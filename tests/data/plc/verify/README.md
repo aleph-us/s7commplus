@@ -15,6 +15,10 @@ BBOOL id padding), an array of UDTs, String/WString, a DTL and an IEC_TIMER.
 
 ## Verify with s7cp-cli
 
+Set `S7CP_CERT_SHA256` to the independently verified PLC certificate fingerprint.
+Check that the engineering tool imports the source as UTF-8 so the WString
+`MötörTest` is preserved.
+
 ```sh
 s7cp-cli browse <plc-ip>            # must list DB_NestedTest.* leaf symbols,
                                     # e.g. DB_NestedTest.point.x,

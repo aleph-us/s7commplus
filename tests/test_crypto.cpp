@@ -11,6 +11,8 @@
 #include "proto/ObjectModel.h"
 #include "proto/Value.h"
 #include "transport/Crypto.h"
+#include "transport/TlsChannel.h"
+#include "s7cp/Errors.h"
 
 using namespace s7cp;
 
@@ -90,4 +92,16 @@ TEST_CASE(crypto_usint_array_roundtrip) {
     CHECK_EQ(v.elements.size(), bytes.size());
     for (size_t i = 0; i < bytes.size(); ++i)
         CHECK_EQ(uint8_t(v.elements[i].i), bytes[i]);
+}
+
+TEST_CASE(plc_certificate_pin) {
+    const std::string actual(64, 'a');
+    transport::TlsChannel::verifyFingerprint(actual, actual);
+    transport::TlsChannel::verifyFingerprint("AA:" + actual.substr(2), actual);
+    for (const auto& bad : {std::string(), actual.substr(1), std::string(64, 'b')}) {
+        bool rejected = false;
+        try { transport::TlsChannel::verifyFingerprint(bad, actual); }
+        catch (const S7cpException& e) { rejected = e.error() == Error::TlsHandshakeFailed; }
+        CHECK(rejected);
+    }
 }

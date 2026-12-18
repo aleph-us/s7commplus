@@ -114,7 +114,7 @@ bool selectNewLegitimation(const std::string& versionStr, bool& parsed) {
 } // namespace
 
 void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
-                        const std::string& password, const std::string& username) {
+                        const std::string& password, const std::string& username, const std::string& certificateSha256) {
     // Make reconnect safe: tear down any previous session state first.
     if (isConnected() || _tls)
         close();
@@ -155,7 +155,12 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
 
     // Step 4: bring up TLS 1.3 over the same COTP data channel.
     _tls = std::make_unique<TlsChannel>(*_cotp);
-    _tls->handshake();
+    try {
+        _tls->handshake(certificateSha256);
+    } catch (...) {
+        close();
+        throw;
+    }
     TRACE("TLS 1.3 handshake complete");
 
     // Step 5: CreateObject over TLS to open the session (null-server session).

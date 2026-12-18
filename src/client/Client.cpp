@@ -41,9 +41,9 @@ Client::Client() : _impl(std::make_unique<Impl>()) {}
 Client::~Client() = default;
 
 void Client::connect(const std::string& host, uint16_t port, int timeoutMs,
-                     const std::string& password, const std::string& username) {
+                     const std::string& password, const std::string& username, const std::string& certificateSha256) {
     _impl->addressBookValid = false;
-    _impl->transport.connect(host, port, timeoutMs, password, username);
+    _impl->transport.connect(host, port, timeoutMs, password, username, certificateSha256);
 }
 
 void Client::disconnect() noexcept {
@@ -357,6 +357,13 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 
 static void encodeStringWrite(transport::Transport& transport, const VarInfo& var,
                               const std::string& utf8, core::ByteWriter& vw);
+
+uint32_t Client::softDatatype(const std::string& symbol) {
+    if (!_impl->addressBookValid) browse();
+    const auto* var = _impl->findSymbol(symbol);
+    if (!var) throw S7cpException(Error::Unsupported, "unknown symbol '" + symbol + "'");
+    return var->softdataType;
+}
 
 void Client::write(const std::string& symbol, const Value& value) {
     // Resolve the symbol against the cached address book (built on first use).

@@ -35,7 +35,8 @@ public:
     /// (>= V3.1) method from the reported firmware. A non-empty `username` uses
     /// the new method's user/password login (requires firmware >= V3.1).
     void connect(const std::string& host, uint16_t port = 102, int timeoutMs = 5000,
-                 const std::string& password = "", const std::string& username = "");
+                 const std::string& password = "", const std::string& username = "",
+                 const std::string& certificateSha256 = "");
 
     /// Deletes the session object on the PLC (best effort - the session pool is
     /// limited) and closes the connection.
@@ -58,6 +59,7 @@ public:
     /// fail the others: each symbol gets its own ReadResult. Connection and
     /// protocol errors still throw.
     std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
+    uint32_t softDatatype(const std::string& symbol);
     void write(const std::string& symbol, const Value& value);
 
     // --- liveness / access ----------------------------------------------

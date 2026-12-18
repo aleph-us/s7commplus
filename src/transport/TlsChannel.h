@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 #include <openssl/ssl.h>
 
@@ -25,7 +26,8 @@ public:
     TlsChannel& operator=(const TlsChannel&) = delete;
 
     /// Drive the TLS 1.3 handshake to completion over the COTP channel.
-    void handshake();
+    void handshake(const std::string& certificateSha256);
+    static void verifyFingerprint(const std::string& expected, const std::string& actual);
 
     /// Encrypt `plain` and send it as one or more COTP TPDUs.
     void send(const uint8_t* plain, size_t len);

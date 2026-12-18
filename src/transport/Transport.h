@@ -47,7 +47,8 @@ public:
     /// or the new AES-CBC method (>= V3.1) from the reported firmware version.
     /// A non-empty `username` uses the new method's user/password variant.
     void connect(const std::string& host, uint16_t port, int timeoutMs = 5000,
-                 const std::string& password = "", const std::string& username = "");
+                 const std::string& password = "", const std::string& username = "",
+                 const std::string& certificateSha256 = "");
 
     void close() noexcept;
     bool isConnected() const noexcept { return _sock.isConnected(); }

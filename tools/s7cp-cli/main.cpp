@@ -3,8 +3,7 @@
 // s7cp-cli: manual diagnostic tool. During early phases it mainly exercises the
 // transport bring-up against a live PLC / PLCSIM Advanced instance.
 //
-//   s7cp-cli connect <host> [port]     TCP + COTP + InitSsl + TLS handshake,
-//                                       then print the TLS exporter secret.
+//   s7cp-cli connect <host> [port]     Check TLS and establish a session.
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,10 +14,9 @@
 
 namespace {
 
-void printHex(const char* label, const uint8_t* p, size_t n) {
-    std::printf("%s", label);
-    for (size_t i = 0; i < n; ++i) std::printf("%02x", p[i]);
-    std::printf("\n");
+const char* certificateEnv() {
+    const char* pin = std::getenv("S7CP_CERT_SHA256");
+    return pin ? pin : "";
 }
 
 // Credentials for legitimation, taken from env vars so they stay off the
@@ -44,11 +42,8 @@ int cmdConnect(int argc, char** argv) {
     s7cp::Client client;
     try {
         std::printf("Connecting to %s:%u ...\n", host.c_str(), port);
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         std::printf("TLS 1.3 handshake OK.\n");
-        auto secret = client.tlsExporterSecret();
-        printHex("OMS exporter secret: ", secret.data(), secret.size());
-        std::printf("Session opened: sessionId=0x%08x\n", client.sessionId());
         client.disconnect();
         return 0;
     } catch (const s7cp::S7cpException& e) {
@@ -67,7 +62,7 @@ int cmdListDb(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         std::printf("Connected (sessionId=0x%08x). Datablocks:\n", client.sessionId());
         auto dbs = client.listDatablocks();
         if (dbs.empty())
@@ -93,7 +88,7 @@ int cmdBrowse(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         std::printf("Connected (sessionId=0x%08x). Symbols:\n", client.sessionId());
         auto vars = client.browse();
         if (vars.empty()) std::printf("  (none)\n");
@@ -122,7 +117,7 @@ int cmdRead(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         s7cp::Value v = client.read(symbol);
         std::printf("%s = ", symbol.c_str());
         switch (v.type) {
@@ -157,7 +152,7 @@ int cmdWrite(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         client.write(symbol, v);
         std::printf("%s written\n", symbol.c_str());
         client.disconnect();
@@ -178,7 +173,7 @@ int cmdPing(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         uint32_t level = client.protectionLevel();
         std::printf("Connected (sessionId=0x%08x). protectionLevel=%u (%s)\n",
                     client.sessionId(), level,
@@ -202,7 +197,7 @@ int cmdTypeInfo(int argc, char** argv) {
 
     s7cp::Client client;
     try {
-        client.connect(host, port, 5000, passwordEnv(), usernameEnv());
+        client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         auto raw = client.debugFetchTypeInfoContainer();
         std::printf("type-info container: %zu bytes\n", raw.size());
         if (outfile) {

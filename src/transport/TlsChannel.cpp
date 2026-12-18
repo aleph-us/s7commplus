@@ -42,10 +42,8 @@ TlsChannel::TlsChannel(Cotp& cotp) : _cotp(cotp) {
         if (SSL_CTX_set1_groups_list(_ctx, "x25519:secp256r1:secp384r1") != 1)
             throw S7cpException(Error::TlsError, sslErr("set1_groups_list"));
 
-        // The PLC presents a self-signed device certificate; the S7comm+ trust
-        // model is the exporter-secret legitimation, not PKI, so we don't verify.
-        SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, nullptr);
-
+        // PLC certificates can be self-signed. Check the exact leaf certificate
+        // after TLS proves key possession, before any S7 session or login.
         _ssl = SSL_new(_ctx);
         if (!_ssl) throw S7cpException(Error::TlsError, sslErr("SSL_new"));
 
@@ -93,10 +91,34 @@ void TlsChannel::feedOneTpdu() {
         throw S7cpException(Error::TlsError, "BIO_write (rbio) short");
 }
 
-void TlsChannel::handshake() {
+void TlsChannel::verifyFingerprint(const std::string& expected, const std::string& actual) {
+    std::string pin;
+    for (char c : expected) {
+        if (c == ':' || c == ' ') continue;
+        if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+        pin += c;
+    }
+    if (pin.size() != 64 || pin != actual)
+        throw S7cpException(Error::TlsHandshakeFailed,
+            "PLC certificate not trusted. Verify this SHA-256 fingerprint independently before configuring it: " + actual);
+}
+
+void TlsChannel::handshake(const std::string& certificateSha256) {
     for (;;) {
         int ret = SSL_do_handshake(_ssl);
         if (ret == 1) {
+            X509* cert = SSL_get0_peer_certificate(_ssl);
+            unsigned char digest[EVP_MAX_MD_SIZE];
+            unsigned int len = 0;
+            if (!cert || X509_digest(cert, EVP_sha256(), digest, &len) != 1 || len != 32)
+                throw S7cpException(Error::TlsHandshakeFailed, "cannot fingerprint the PLC certificate");
+            constexpr char hex[] = "0123456789abcdef";
+            std::string actual;
+            for (unsigned int n = 0; n < len; ++n) {
+                actual += hex[digest[n] >> 4];
+                actual += hex[digest[n] & 15];
+            }
+            verifyFingerprint(certificateSha256, actual);
             pumpOutgoing(); // flush any final flight
             return;
         }
