@@ -124,8 +124,9 @@ inline ValuePtr rid(uint32_t v) { return std::make_shared<ValueRID>(v); }
 /// Map a Siemens soft datatype to the on-wire value datatype tag for scalar
 /// writes (e.g. Char writes a USInt, Date a UInt, LTime a Timespan). Returns 0
 /// for types without a scalar wire form (strings, packed system types).
-inline uint8_t softDatatypeToDatatype(uint8_t sdt) {
+inline uint8_t softDatatypeToDatatype(uint32_t sdt) {
     switch (sdt) {
+        case softdt::BBool:
         case softdt::Bool:      return dtype::Bool;
         case softdt::Byte:      return dtype::Byte;
         case softdt::Char:      return dtype::USInt;

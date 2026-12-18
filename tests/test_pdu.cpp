@@ -207,6 +207,17 @@ TEST_CASE(pdu_write_variables_request_golden) {
     CHECK_EQ(buildWriteVariables(9, kSession, 4, {item}), kWriteVariablesRequest);
 }
 
+TEST_CASE(pdu_write_optimized_boolean) {
+    CHECK_EQ(softDatatypeToDatatype(40), dtype::Bool);
+    CHECK_EQ(softDatatypeToDatatype(0x101), 0); // Do not narrow unknown ids to BOOL.
+    for (uint8_t value : {0, 1}) {
+        core::ByteWriter writer;
+        encodeScalar(writer, softDatatypeToDatatype(softdt::BBool), value, 0.0);
+        const std::vector<uint8_t> expected{0, 1, value};
+        CHECK_EQ(writer.data(), expected);
+    }
+}
+
 TEST_CASE(pdu_explore_datablocks_request_golden) {
     CHECK_EQ(buildListDatablocksExplore(4, kSession, 1), kExploreDatablocksRequest);
 }

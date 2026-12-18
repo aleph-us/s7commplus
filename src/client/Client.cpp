@@ -162,28 +162,33 @@ void appendUtf8(std::string& s, uint32_t cp) {
 }
 
 // Decode the next UTF-8 code point of `s` starting at `i` (advanced past it).
-// Malformed input degrades to the replacement handling of the caller by
-// returning the raw byte.
 uint32_t nextUtf8(const std::string& s, size_t& i) {
-    uint8_t b0 = static_cast<uint8_t>(s[i++]);
-    if (b0 < 0x80) return b0;
-    int extra = (b0 >= 0xf0) ? 3 : (b0 >= 0xe0) ? 2 : (b0 >= 0xc0) ? 1 : 0;
-    uint32_t cp = (extra == 3) ? (b0 & 0x07u) : (extra == 2) ? (b0 & 0x0fu)
-                                              : (extra == 1) ? (b0 & 0x1fu) : b0;
-    for (int k = 0; k < extra; ++k) {
-        if (i >= s.size() || (static_cast<uint8_t>(s[i]) & 0xc0) != 0x80) return b0;
+    const auto first = static_cast<uint8_t>(s[i++]);
+    if (first < 0x80) return first;
+    if (first < 0xc2 || first > 0xf4)
+        throw S7cpException(Error::Unsupported, "write: invalid UTF-8");
+    const unsigned extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+    uint32_t cp = first & (0x3fu >> extra);
+    for (unsigned k = 0; k < extra; ++k) {
+        if (i == s.size() || (static_cast<uint8_t>(s[i]) & 0xc0) != 0x80)
+            throw S7cpException(Error::Unsupported, "write: invalid UTF-8");
         cp = (cp << 6) | (static_cast<uint8_t>(s[i++]) & 0x3f);
     }
+    if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
+        throw S7cpException(Error::Unsupported, "write: invalid UTF-8");
     return cp;
 }
 
-// UTF-8 -> Latin-1 bytes for String tags. Code points above 0xff become '?'.
+// Reject unrepresentable text instead of silently changing a command.
 std::vector<uint8_t> utf8ToLatin1(const std::string& s) {
     std::vector<uint8_t> out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
         uint32_t cp = nextUtf8(s, i);
-        out.push_back(cp <= 0xff ? static_cast<uint8_t>(cp) : uint8_t('?'));
+        if (cp > 0xff)
+            throw S7cpException(Error::Unsupported, "write: character outside STRING range");
+        out.push_back(static_cast<uint8_t>(cp));
     }
     return out;
 }
@@ -366,31 +371,38 @@ uint32_t Client::softDatatype(const std::string& symbol) {
 }
 
 void Client::write(const std::string& symbol, const Value& value) {
-    // Resolve the symbol against the cached address book (built on first use).
+    write({{symbol, value}});
+}
+
+void Client::write(const std::vector<WriteRequest>& requests) {
+    if (requests.empty()) return;
     if (!_impl->addressBookValid) browse();
-    const VarInfo* found = _impl->findSymbol(symbol);
-    if (!found)
-        throw S7cpException(Error::Unsupported, "write: unknown symbol '" + symbol + "'");
+    std::vector<proto::WriteItem> items;
+    items.reserve(requests.size());
+    for (const auto& [symbol, value] : requests) {
+        const VarInfo* found = _impl->findSymbol(symbol);
+        if (!found)
+            throw S7cpException(Error::Unsupported, "write: unknown symbol '" + symbol + "'");
 
-    proto::WriteItem item;
-    item.address.accessArea = found->relationId;
-    item.address.accessSubArea = found->accessSubArea;
-    item.address.lid = found->lids;
+        proto::WriteItem item;
+        item.address.accessArea = found->relationId;
+        item.address.accessSubArea = found->accessSubArea;
+        item.address.lid = found->lids;
 
-    core::ByteWriter vw;
-    if (isStringSdt(found->softdataType)) {
-        encodeStringWrite(_impl->transport, *found, value.s, vw);
-    } else {
-        uint8_t datatype =
-            proto::softDatatypeToDatatype(static_cast<uint8_t>(found->softdataType));
-        if (datatype == 0)
-            throw S7cpException(Error::Unsupported,
-                "write: unsupported soft datatype " + std::to_string(found->softdataType));
-        proto::encodeScalar(vw, datatype, value.i, value.d);
+        core::ByteWriter vw;
+        if (isStringSdt(found->softdataType)) {
+            encodeStringWrite(_impl->transport, *found, value.s, vw);
+        } else {
+            const uint8_t datatype = proto::softDatatypeToDatatype(found->softdataType);
+            if (datatype == 0)
+                throw S7cpException(Error::Unsupported,
+                    "write: unsupported soft datatype " + std::to_string(found->softdataType));
+            proto::encodeScalar(vw, datatype, value.i, value.d);
+        }
+        item.value = vw.data();
+        items.push_back(std::move(item));
     }
-    item.value = vw.data();
-
-    _impl->transport.writeValues({item});
+    _impl->transport.writeValues(items);
 }
 
 static void encodeStringWrite(transport::Transport& transport, const VarInfo& var,
@@ -410,6 +422,8 @@ static void encodeStringWrite(transport::Transport& transport, const VarInfo& va
         throw S7cpException(Error::PlcError,
             "write: could not read '" + var.symbol + "' to determine the string capacity");
     const uint64_t maxLen = static_cast<uint64_t>(it->second.elements[0].i);
+    if (maxLen > (var.softdataType == proto::softdt::WString ? 65535u : 255u))
+        throw S7cpException(Error::PlcError, "write: invalid string capacity for '" + var.symbol + "'");
 
     if (var.softdataType == proto::softdt::WString) {
         std::vector<uint16_t> units = utf8ToUtf16(utf8);

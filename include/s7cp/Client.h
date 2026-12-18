@@ -61,6 +61,9 @@ public:
     std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
     uint32_t softDatatype(const std::string& symbol);
     void write(const std::string& symbol, const Value& value);
+    /// Resolve and encode every item before the first SetMultiVariables.
+    /// A PLC rejection or transport error may leave some items written.
+    void write(const std::vector<WriteRequest>& requests);
 
     // --- liveness / access ----------------------------------------------
     /// Effective protection level of the session (EffectiveProtectionLevel):

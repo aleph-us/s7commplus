@@ -52,6 +52,7 @@ constexpr uint8_t S7String = 0x19;
 // soft INT=5 maps to dtype::Int=0x07.
 namespace softdt {
 constexpr uint8_t Bool = 1;
+constexpr uint8_t BBool = 40; // optimized BOOL (bit-addressed by the PLC)
 constexpr uint8_t Byte = 2;
 constexpr uint8_t Word = 4;
 constexpr uint8_t Int = 5;

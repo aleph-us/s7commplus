@@ -35,6 +35,12 @@ struct Value {
     std::vector<uint32_t> memberIds;   // struct member ids (parallel to elements)
 };
 
+/// A single leaf of a symbolic write request.
+struct WriteRequest {
+    std::string symbol;
+    Value value;
+};
+
 /// One entry of the symbolic address book (a browsable variable).
 struct VarInfo {
     std::string symbol;      ///< fully qualified name, e.g. "DataBlock.Motor.Speed"

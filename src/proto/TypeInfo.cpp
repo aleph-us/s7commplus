@@ -227,7 +227,6 @@ std::vector<TypeInfoBlock> parseTypeInfoContainer(const std::vector<uint8_t>& pd
 
 namespace {
 
-constexpr uint32_t kSoftdatatypeBBool = 40;
 constexpr int kMaxDepth = 16; // guards against cyclic relation ids
 
 struct Expander {
@@ -309,7 +308,7 @@ struct Expander {
                 emitArrayElement(var, oi, ename, path, id, depth);
 
                 ++xx[0];
-                if (var.softdatatype == kSoftdatatypeBBool &&
+                if (var.softdatatype == softdt::BBool &&
                     xx[0] >= oi.mdimArrayElementCount[0] &&
                     oi.mdimArrayElementCount[0] % 8 != 0) {
                     id += 8 - (xx[0] % 8);
