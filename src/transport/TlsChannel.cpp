@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// TLS 1.3 over the COTP data channel via OpenSSL memory BIOs.
+
+#include "transport/TlsChannel.h"
+
+#include "s7cp/Errors.h"
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+
+namespace s7cp::transport {
+
+namespace {
+std::string sslErr(const char* ctx) {
+    unsigned long e = ERR_get_error();
+    char buf[256] = {0};
+    if (e) ERR_error_string_n(e, buf, sizeof(buf));
+    return std::string(ctx) + ": " + (e ? buf : "unknown TLS error");
+}
+} // namespace
+
+TlsChannel::TlsChannel(Cotp& cotp) : _cotp(cotp) {
+    // The destructor does not run if the constructor throws, so every failure
+    // path below must release what was already created.
+    bool biosAttached = false;
+    try {
+        _ctx = SSL_CTX_new(TLS_client_method());
+        if (!_ctx) throw S7cpException(Error::TlsError, sslErr("SSL_CTX_new"));
+
+        // Force TLS 1.3 with AES-GCM suites: constant 16-byte record expansion,
+        // which is what makes S7comm+ fragmentation sizing deterministic.
+        SSL_CTX_set_min_proto_version(_ctx, TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(_ctx, TLS1_3_VERSION);
+        if (SSL_CTX_set_ciphersuites(_ctx, "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256") != 1)
+            throw S7cpException(Error::TlsError, sslErr("set_ciphersuites"));
+
+        // Restrict key-exchange groups to classic ECDHE. OpenSSL 3.5+ offers a
+        // post-quantum hybrid group (X25519MLKEM768) by default whose key_share is
+        // ~1.2 KB; that inflates the ClientHello past the negotiated COTP TPDU size
+        // and the PLC drops the connection. Classic groups keep it in one TPDU.
+        if (SSL_CTX_set1_groups_list(_ctx, "x25519:secp256r1:secp384r1") != 1)
+            throw S7cpException(Error::TlsError, sslErr("set1_groups_list"));
+
+        // The PLC presents a self-signed device certificate; the S7comm+ trust
+        // model is the exporter-secret legitimation, not PKI, so we don't verify.
+        SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, nullptr);
+
+        _ssl = SSL_new(_ctx);
+        if (!_ssl) throw S7cpException(Error::TlsError, sslErr("SSL_new"));
+
+        _rbio = BIO_new(BIO_s_mem());
+        _wbio = BIO_new(BIO_s_mem());
+        if (!_rbio || !_wbio) throw S7cpException(Error::TlsError, "BIO_new failed");
+        SSL_set_bio(_ssl, _rbio, _wbio); // takes ownership of both BIOs
+        biosAttached = true;
+        SSL_set_connect_state(_ssl);
+    } catch (...) {
+        if (!biosAttached) {
+            if (_rbio) BIO_free(_rbio);
+            if (_wbio) BIO_free(_wbio);
+        }
+        if (_ssl) SSL_free(_ssl);
+        if (_ctx) SSL_CTX_free(_ctx);
+        _rbio = _wbio = nullptr;
+        _ssl = nullptr;
+        _ctx = nullptr;
+        throw;
+    }
+}
+
+TlsChannel::~TlsChannel() {
+    if (_ssl) SSL_free(_ssl); // frees the attached BIOs too
+    if (_ctx) SSL_CTX_free(_ctx);
+}
+
+void TlsChannel::pumpOutgoing() {
+    // Drain everything OpenSSL queued in the write-BIO and ship it as one TPDU.
+    // A single handshake flight fits comfortably in one TPDU at our sizes.
+    std::vector<uint8_t> out;
+    char buf[4096];
+    int n;
+    while ((n = BIO_read(_wbio, buf, sizeof(buf))) > 0)
+        out.insert(out.end(), buf, buf + n);
+    if (!out.empty())
+        _cotp.sendTpdu(out);
+}
+
+void TlsChannel::feedOneTpdu() {
+    std::vector<uint8_t> in = _cotp.recvTpdu();
+    int written = BIO_write(_rbio, in.data(), static_cast<int>(in.size()));
+    if (written <= 0 || static_cast<size_t>(written) != in.size())
+        throw S7cpException(Error::TlsError, "BIO_write (rbio) short");
+}
+
+void TlsChannel::handshake() {
+    for (;;) {
+        int ret = SSL_do_handshake(_ssl);
+        if (ret == 1) {
+            pumpOutgoing(); // flush any final flight
+            return;
+        }
+        int err = SSL_get_error(_ssl, ret);
+        if (err == SSL_ERROR_WANT_READ) {
+            pumpOutgoing();   // send our flight first
+            feedOneTpdu();    // then wait for the peer's
+        } else if (err == SSL_ERROR_WANT_WRITE) {
+            pumpOutgoing();
+        } else {
+            throw S7cpException(Error::TlsHandshakeFailed, sslErr("SSL_do_handshake"));
+        }
+    }
+}
+
+void TlsChannel::send(const uint8_t* plain, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int n = SSL_write(_ssl, plain + off, static_cast<int>(len - off));
+        if (n <= 0)
+            throw S7cpException(Error::TlsError, sslErr("SSL_write"));
+        off += static_cast<size_t>(n);
+        pumpOutgoing();
+    }
+}
+
+std::vector<uint8_t> TlsChannel::recv() {
+    std::vector<uint8_t> plain;
+    for (;;) {
+        char buf[4096];
+        int n = SSL_read(_ssl, buf, sizeof(buf));
+        if (n > 0) {
+            plain.insert(plain.end(), buf, buf + n);
+            // Return once OpenSSL has no more buffered plaintext for now.
+            if (SSL_pending(_ssl) == 0) return plain;
+            continue;
+        }
+        int err = SSL_get_error(_ssl, n);
+        if (err == SSL_ERROR_WANT_READ) {
+            feedOneTpdu(); // need another ciphertext TPDU to make progress
+            continue;
+        }
+        throw S7cpException(Error::TlsError, sslErr("SSL_read"));
+    }
+}
+
+std::array<uint8_t, 32> TlsChannel::exporterSecret() const {
+    std::array<uint8_t, 32> secret{};
+    static const char kLabel[] = "EXPERIMENTAL_OMS";
+    if (SSL_export_keying_material(_ssl, secret.data(), secret.size(),
+                                  kLabel, 16, nullptr, 0, 0) != 1)
+        throw S7cpException(Error::TlsError, sslErr("export_keying_material"));
+    return secret;
+}
+
+} // namespace s7cp::transport

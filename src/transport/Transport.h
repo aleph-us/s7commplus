@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/Frame.h"
+#include "proto/Explore.h"
+#include "proto/GetMultiVariables.h"
+#include "proto/GetVarSubstreamed.h"
+#include "proto/SetMultiVariables.h"
+#include "proto/SetVariable.h"
+#include "proto/TypeInfo.h"
+#include "transport/Cotp.h"
+#include "transport/Socket.h"
+#include "transport/TlsChannel.h"
+
+namespace s7cp::transport {
+
+// Orchestrates the full S7comm+ transport stack and presents the session layer
+// a simple PDU-in / PDU-out interface.
+//
+// Connect sequence (mirrors S7CommPlusConnection.Connect):
+//   1. TCP connect
+//   2. COTP connection request / confirm
+//   3. InitSsl exchange as *plaintext* S7comm+ frames
+//   4. TLS 1.3 handshake over the COTP data channel
+//   5. all further PDUs are S7comm+ frames carried inside TLS
+class Transport {
+public:
+    Transport() = default;
+
+    /// Best-effort session teardown: a Transport that goes out of scope without
+    /// an explicit close() must still DeleteObject its session on the PLC (the
+    /// PLC's session pool is limited).
+    ~Transport() { close(); }
+
+    Transport(const Transport&) = delete;
+    Transport& operator=(const Transport&) = delete;
+
+    /// Steps 1-4. After this returns, sendPdu/recvPdu operate over TLS. If
+    /// `password` is non-empty and the session's access is restricted, performs
+    /// password legitimation, selecting the legacy method (firmware V2.9-V3.0)
+    /// or the new AES-CBC method (>= V3.1) from the reported firmware version.
+    /// A non-empty `username` uses the new method's user/password variant.
+    void connect(const std::string& host, uint16_t port, int timeoutMs = 5000,
+                 const std::string& password = "", const std::string& username = "");
+
+    void close() noexcept;
+    bool isConnected() const noexcept { return _sock.isConnected(); }
+
+    /// Send a complete S7comm+ PDU payload (starting at the opcode; the frame
+    /// header/trailer and fragmentation are handled here). Encrypted.
+    void sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload);
+
+    /// Receive one complete S7comm+ PDU. The returned buffer begins with the
+    /// protocol-version byte (as produced by the reassembler). Encrypted.
+    std::vector<uint8_t> recvPdu();
+
+    /// TLS exporter secret used by the legitimation step.
+    std::array<uint8_t, 32> exporterSecret() const { return _tls->exporterSecret(); }
+
+    /// Session id assigned by the PLC in the CreateObject handshake (0 until the
+    /// session is open).
+    uint32_t sessionId() const { return _sessionId; }
+
+    /// Next monotonic sequence number for a request (pre-increment, matching
+    /// GetNextSequenceNumber).
+    uint16_t nextSequenceNumber();
+
+    /// List the datablocks on the PLC (Explore, filtered to the DB class). Each
+    /// entry's typeInfoRelId is filled by reading LID 1 of the block.
+    std::vector<proto::DatablockEntry> listDatablocks();
+
+    /// Read variables by address (GetMultiVariables). Requests larger than the
+    /// PLC's TagsPerReadRequestMax are split into several round-trips and the
+    /// results merged (item numbers stay 1-based over the whole address list).
+    /// Per-item failures are reported in the response's `errors` map; only
+    /// transport/session errors throw.
+    proto::GetMultiVariablesResponse readValues(const std::vector<proto::ItemAddress>& addresses);
+
+    /// Write variables (SetMultiVariables), split by TagsPerWriteRequestMax.
+    /// Throws on a PLC-reported error; the message lists the failing items.
+    void writeValues(const std::vector<proto::WriteItem>& items);
+
+    /// Read a single session attribute via GetVarSubStreamed (Get-family).
+    proto::GetVarSubstreamedResponse readSubstreamed(uint32_t address);
+
+    /// Write a single session attribute via SetVariable (Set-family). `value` is
+    /// a pre-serialized PValue (flags + datatype + payload).
+    proto::SetVariableResponse setVariable(uint32_t address, const std::vector<uint8_t>& value);
+
+    /// Legacy password legitimation (firmware V2.9-V3.0): read the challenge
+    /// from ServerSessionRequest and write sha1(password) XOR challenge back to
+    /// ServerSessionResponse. Throws Error::AccessDenied on rejection.
+    void legitimateLegacy(const std::string& password);
+
+    /// New password legitimation (firmware >= V3.1): AES-256-CBC encrypt the
+    /// credential payload with a key derived from the OMS exporter secret and an
+    /// IV taken from the challenge, then write it to Legitimate. Throws
+    /// Error::AccessDenied on rejection.
+    void legitimateNew(const std::string& password, const std::string& username);
+
+    /// Fetch the raw OMS type-info container PDU (for browse development).
+    std::vector<uint8_t> fetchTypeInfoContainerRaw();
+
+    /// Fetch and parse the type-info container into per-block variable lists.
+    std::vector<proto::TypeInfoBlock> browseTypeInfo();
+
+    /// S7comm+ payload budget per fragment, derived from the negotiated TPDU
+    /// size minus TPKT/COTP/TLS/header/trailer overhead.
+    size_t maxFrameChunk() const { return _maxChunk; }
+
+private:
+    // Plaintext frame send/recv, used only for the pre-TLS InitSsl exchange.
+    void sendPlainPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload);
+    std::vector<uint8_t> recvPlainPdu();
+
+    /// Best-effort DeleteObject of the own session so the PLC frees the slot.
+    void deleteSession() noexcept;
+
+    /// Read the PLC's per-request tag limits (SystemLimits LID 1000/1001) after
+    /// session setup; keeps the conservative defaults when the read fails.
+    void readSystemLimits() noexcept;
+
+    /// One GetMultiVariables round-trip (at most _tagsPerReadMax addresses).
+    proto::GetMultiVariablesResponse readValuesChunk(const std::vector<proto::ItemAddress>& addresses);
+
+    /// Verify a response against its request: sequence-number mismatch throws
+    /// (session out of sync); integrity mismatch (expected = seq + integrityId)
+    /// is logged but tolerated, matching checkResponseWithIntegrity.
+    void verifyResponse(const char* what, uint16_t requestSeq, uint32_t requestIntegrityId,
+                        uint16_t responseSeq, uint32_t responseIntegrityId,
+                        bool checkIntegrity);
+
+    Socket _sock;
+    std::unique_ptr<Cotp> _cotp;
+    std::unique_ptr<TlsChannel> _tls;
+    core::frame::Reassembler _reasm;
+    std::vector<uint8_t> _rxBuf; ///< decrypted bytes not yet consumed by recvPdu
+                                 ///< (a S7comm+ chunk may span TLS records)
+    size_t _maxChunk = 960; // conservative default until TPDU size is negotiated
+    uint16_t _sequenceNumber = 0;
+    uint32_t _sessionId = 0;
+    uint32_t _integrityId = 0;     // counter for Get-family requests
+    uint32_t _integrityIdSet = 0;  // counter for Set-family requests
+    uint32_t _tagsPerReadMax = 20;  // PLC limit, refreshed from SystemLimits
+    uint32_t _tagsPerWriteMax = 20; // PLC limit, refreshed from SystemLimits
+    std::vector<uint8_t> _omsSecret; // rolled key state for repeated new-method legitimation
+};
+
+} // namespace s7cp::transport

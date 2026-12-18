@@ -1,0 +1,10 @@
+TYPE "UT_Point"
+VERSION : 0.1
+   STRUCT
+      x : Int;   // UDT member: Int
+      y : Int;   // UDT member: Int
+      active : Bool;   // UDT member: Bool
+      scale : Real;   // UDT member: Real
+   END_STRUCT;
+
+END_TYPE

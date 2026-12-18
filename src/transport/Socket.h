@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace s7cp::transport {
+
+/// Minimal blocking TCP socket with a read timeout, portable across POSIX and
+/// Winsock. Only what the S7comm+ transport needs: connect, send-all,
+/// recv-exactly.
+class Socket {
+public:
+    Socket() = default;
+    ~Socket();
+
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+
+    /// Connect to host:port. Throws S7cpException(TcpConnectFailed) on failure.
+    void connect(const std::string& host, uint16_t port, int connectTimeoutMs = 5000);
+
+    void close() noexcept;
+    bool isConnected() const noexcept { return _fd != kInvalid; }
+
+    void setReadTimeout(int ms) { _readTimeoutMs = ms; }
+
+    /// Send exactly `len` bytes. Throws on error.
+    void sendAll(const uint8_t* data, size_t len);
+
+    /// Receive exactly `len` bytes into `buf`. Throws on error/timeout/EOF.
+    void recvAll(uint8_t* buf, size_t len);
+
+private:
+#ifdef _WIN32
+    using Handle = uintptr_t; // SOCKET
+    static const Handle kInvalid = static_cast<Handle>(~0);
+#else
+    using Handle = int;
+    static const Handle kInvalid = -1;
+#endif
+    Handle _fd = kInvalid;
+    int _readTimeoutMs = 5000;
+};
+
+} // namespace s7cp::transport
