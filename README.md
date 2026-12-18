@@ -17,7 +17,9 @@ Wiens and rewritten in C++. The PLC test programs in `tests/data/plc/`
 
 As a derivative work this library is licensed under the **LGPL-3.0** (see
 `lgpl-3.0.txt` and `gpl.txt`). It MUST be built and linked as a shared
-library.
+library. Codec tests use a separate, uninstalled shared library to
+exercise private interfaces without embedding the implementation in an
+executable. Both targets stay shared even with `BUILD_SHARED_LIBS=OFF`.
 
 ## Supported PLCs
 
@@ -57,6 +59,11 @@ s7cp-cli browse <plc>
 s7cp-cli read <plc> <symbol>
 s7cp-cli ping <plc>
 ```
+
+Set `S7CP_CERT_SHA256` to the SHA-256 fingerprint of the PLC leaf
+certificate. Confirm it against a trusted copy before connecting. The client
+rejects missing or mismatched pins before sending credentials. Use a new
+pin after replacing the certificate.
 
 The password and user name come from the environment variables
 `S7CP_PASSWORD` and `S7CP_USERNAME`. `S7CP_TRACE=1` prints a protocol trace to

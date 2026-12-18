@@ -3,8 +3,9 @@
 
 set(TESTUNIT "PlatformPLCSiemensS7CommPlus-testrunner")
 
-add_executable(${TESTUNIT}
-	test_main.cpp
+# Internal codecs are hidden. Only the test entry point crosses this DLL boundary.
+s7cp_shared(S7CommPlusCodecTests ${SRCS}
+	test_suite.cpp
 	test_vlq.cpp
 	test_frame.cpp
 	test_pdu.cpp
@@ -14,10 +15,12 @@ add_executable(${TESTUNIT}
 	test_hardening.cpp
 )
 # test_values.cpp reads the TIA test-program sources under data/.
-target_compile_definitions(${TESTUNIT} PRIVATE
+target_compile_definitions(S7CommPlusCodecTests PRIVATE
 	S7CP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
-target_link_libraries(${TESTUNIT} PRIVATE Devss7commplus_obj)
-target_include_directories(${TESTUNIT} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_include_directories(S7CommPlusCodecTests PRIVATE ../src ../include)
+add_executable(${TESTUNIT} test_main.cpp)
+target_include_directories(${TESTUNIT} PRIVATE ../include)
+target_link_libraries(${TESTUNIT} PRIVATE S7CommPlusCodecTests)
 
 add_test(NAME PlatformPLCSiemensS7CommPlus WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 	COMMAND $<TARGET_FILE:${TESTUNIT}>)

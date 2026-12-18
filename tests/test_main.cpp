@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "TestHarness.h"
+#include "s7cp/Export.h"
 
-int main() { return s7cptest::runAllTests(); }
+extern "C" S7CP_API int runCodecTests();
+
+int main() { return runCodecTests(); }

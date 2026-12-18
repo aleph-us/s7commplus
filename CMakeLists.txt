@@ -1,10 +1,8 @@
 #
 # s7commplus - S7comm-plus client for S7-1200/1500 optimized data blocks
 #
-# IMPORTANT: This library is licensed under LGPL-3.0 and MUST be built as a
-# shared/dynamic library only. Static linking is NOT permitted as it would
-# require the consuming application to also be distributed under (L)GPL terms.
-#
+# Project policy requires shared linking for these LGPL-3.0 dependencies
+# in every build, regardless of BUILD_SHARED_LIBS.
 # See: lgpl-3.0.txt and README.md in this directory
 #
 
@@ -12,7 +10,6 @@ set(LIBNAME s7commplus)
 set(LIB_NAMESPACE Devs)
 set(TARGET_NAME ${LIB_NAMESPACE}${LIBNAME})
 set(TARGET_ALIAS_NAME ${LIB_NAMESPACE}::${LIBNAME})
-set(OBJECT_NAME ${TARGET_NAME}_obj)
 
 set(SRCS
 	src/core/Errors.cpp
@@ -44,26 +41,18 @@ find_package(OpenSSL 3.0 REQUIRED)
 
 read_lib_version(LIBVERSION)
 
-# The translation units are compiled once into an OBJECT library: the unit
-# tests link it directly to reach the internal codecs, which the shared
-# library hides behind S7CP_API visibility.
-add_library(${OBJECT_NAME} OBJECT ${SRCS})
-target_include_directories(${OBJECT_NAME}
-	PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-	PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(${OBJECT_NAME} PUBLIC OpenSSL::SSL OpenSSL::Crypto)
-target_compile_definitions(${OBJECT_NAME} PRIVATE S7CP_BUILDING)
-set_target_properties(${OBJECT_NAME} PROPERTIES
-	POSITION_INDEPENDENT_CODE ON
-	CXX_VISIBILITY_PRESET hidden
-	VISIBILITY_INLINES_HIDDEN ON
-)
-if (WIN32)
-	target_link_libraries(${OBJECT_NAME} PUBLIC ws2_32)
-endif()
+# Keep the implementation in shared libraries even for private codec tests.
+function(s7cp_shared target)
+	add_library(${target} SHARED ${ARGN})
+	target_compile_definitions(${target} PRIVATE S7CP_BUILDING)
+	set_target_properties(${target} PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+	target_link_libraries(${target} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+	if(WIN32)
+		target_link_libraries(${target} PRIVATE ws2_32)
+	endif()
+endfunction()
 
-add_library(${TARGET_NAME} SHARED $<TARGET_OBJECTS:${OBJECT_NAME}>)
+s7cp_shared(${TARGET_NAME} ${SRCS})
 add_library(${TARGET_ALIAS_NAME} ALIAS ${TARGET_NAME})
 
 set_target_properties(${TARGET_NAME}
@@ -76,10 +65,7 @@ target_include_directories(${TARGET_NAME}
 	PUBLIC
 		$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
-target_link_libraries(${TARGET_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-if (WIN32)
-	target_link_libraries(${TARGET_NAME} PRIVATE ws2_32)
-endif()
+target_include_directories(${TARGET_NAME} PRIVATE src)
 
 install(
 	TARGETS "${TARGET_NAME}"
@@ -94,5 +80,6 @@ install(
 add_subdirectory(tools/s7cp-cli)
 
 if (DEVS_ENABLE_TESTS)
+	list(TRANSFORM SRCS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 	add_subdirectory(tests)
 endif()
