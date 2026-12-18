@@ -54,6 +54,10 @@ public:
     /// first use) and read/write the values.
     Value read(const std::string& symbol);
     std::vector<Value> read(const std::vector<std::string>& symbols);
+    /// Like read(), but one unknown symbol or one item the PLC refuses does not
+    /// fail the others: each symbol gets its own ReadResult. Connection and
+    /// protocol errors still throw.
+    std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
     void write(const std::string& symbol, const Value& value);
 
     // --- liveness / access ----------------------------------------------

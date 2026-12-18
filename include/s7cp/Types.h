@@ -45,6 +45,14 @@ struct VarInfo {
     ValueType type = ValueType::Null;
 };
 
+/// The outcome of reading one symbol of a multi-symbol read: the value, or why
+/// there is none (`error` is then not Error::Ok and `message` says more).
+struct ReadResult {
+    Value value;
+    int error = 0;           ///< an s7cp::Error, 0 (Error::Ok) for a value
+    std::string message;
+};
+
 /// A datablock discovered during browse.
 struct DatablockInfo {
     std::string name;

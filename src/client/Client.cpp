@@ -294,41 +294,63 @@ Value Client::read(const std::string& symbol) {
 }
 
 std::vector<Value> Client::read(const std::vector<std::string>& symbols) {
-    if (symbols.empty()) return {};
+    std::vector<ReadResult> results = readEach(symbols);
+    std::vector<Value> out;
+    out.reserve(results.size());
+    for (auto& result : results) {
+        if (result.error != static_cast<int>(Error::Ok))
+            throw S7cpException(static_cast<Error>(result.error), result.message);
+        out.push_back(std::move(result.value));
+    }
+    return out;
+}
+
+std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols) {
+    std::vector<ReadResult> out(symbols.size());
+    if (symbols.empty()) return out;
     // Resolve symbols against the cached address book (built on first use).
+    // Unknown symbols get their error here and are left out of the request.
     if (!_impl->addressBookValid) browse();
     std::vector<proto::ItemAddress> addresses;
-    std::vector<uint32_t> softTypes; // per item, to interpret String/WString
-    for (const auto& sym : symbols) {
-        const VarInfo* found = _impl->findSymbol(sym);
-        if (!found)
-            throw S7cpException(Error::Unsupported, "read: unknown symbol '" + sym + "'");
+    std::vector<uint32_t> softTypes; // per request item, to interpret String/WString
+    std::vector<size_t> positions;   // request item -> index in symbols
+    for (size_t k = 0; k < symbols.size(); ++k) {
+        const VarInfo* found = _impl->findSymbol(symbols[k]);
+        if (!found) {
+            out[k].error = static_cast<int>(Error::Unsupported);
+            out[k].message = "read: unknown symbol '" + symbols[k] + "'";
+            continue;
+        }
         proto::ItemAddress adr;
         adr.accessArea = found->relationId;
         adr.accessSubArea = found->accessSubArea;
         adr.lid = found->lids;
         addresses.push_back(adr);
         softTypes.push_back(found->softdataType);
+        positions.push_back(k);
     }
+    if (addresses.empty()) return out;
 
     proto::GetMultiVariablesResponse resp = _impl->transport.readValues(addresses);
-    std::vector<Value> out;
-    for (uint32_t i = 1; i <= symbols.size(); ++i) {
+    for (uint32_t i = 1; i <= addresses.size(); ++i) {
+        ReadResult& result = out[positions[i - 1]];
+        const std::string& symbol = symbols[positions[i - 1]];
         auto it = resp.values.find(i);
         if (it == resp.values.end()) {
             auto errIt = resp.errors.find(i);
             std::string detail = errIt != resp.errors.end()
                 ? " (PLC error " + std::to_string(errIt->second) + ")"
                 : "";
-            throw S7cpException(Error::PlcError,
-                "read: no value for '" + symbols[i - 1] + "'" + detail);
+            result.error = static_cast<int>(Error::PlcError);
+            result.message = "read: no value for '" + symbol + "'" + detail;
+            continue;
         }
         // String/WString values arrive as a char array with a length header.
         if (isStringSdt(softTypes[i - 1]) && it->second.flags != 0)
-            out.push_back(stringFromArray(it->second,
-                                          softTypes[i - 1] == proto::softdt::WString));
+            result.value = stringFromArray(it->second,
+                                           softTypes[i - 1] == proto::softdt::WString);
         else
-            out.push_back(toPublicValue(it->second));
+            result.value = toPublicValue(it->second);
     }
     return out;
 }
