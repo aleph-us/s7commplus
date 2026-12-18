@@ -1,0 +1,76 @@
+DATA_BLOCK "DB_NestedTest"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+
+STRUCT
+    "counter" : Int;
+    "big" : LReal;
+    "point" : "UT_Point";
+
+    "geo" : Struct
+        "width" : Real;
+        "label" : WString[8];
+
+        "depth" : Struct
+            "a" : DInt;
+            "b" : Word;
+        END_STRUCT;
+    END_STRUCT;
+
+    "arr_int" : Array[1..5] OF Int;
+    "arr_md" : Array[10..11, 20..22] OF DInt;
+    "arr_bool" : Array[0..9] OF Bool;
+    "arr_bool_md" : Array[0..1, 0..4] OF Bool;
+    "arr_udt" : Array[0..2] OF "UT_Point";
+
+    "name" : String[16];
+    "wname" : WString[16];
+    "stamp" : DTL;
+    "timer1" : IEC_TIMER;
+END_STRUCT;
+
+BEGIN
+    "counter" := 1234;
+    "big" := 987.125;
+
+    "point"."x" := 11;
+    "point"."y" := -22;
+    "point"."active" := TRUE;
+    "point"."scale" := 1.5;
+
+    "geo"."width" := 3.25;
+    "geo"."label" := WSTRING#'Geo';
+    "geo"."depth"."a" := -123456;
+    "geo"."depth"."b" := W#16#CAFE;
+
+    "arr_int"[1] := 10;
+    "arr_int"[2] := 20;
+    "arr_int"[3] := 30;
+    "arr_int"[4] := 40;
+    "arr_int"[5] := 50;
+
+    "arr_md"[10, 20] := 1;
+    "arr_md"[10, 21] := 2;
+    "arr_md"[10, 22] := 3;
+    "arr_md"[11, 20] := 4;
+    "arr_md"[11, 21] := 5;
+    "arr_md"[11, 22] := 6;
+
+    "arr_bool"[0] := TRUE;
+    "arr_bool"[3] := TRUE;
+    "arr_bool"[9] := TRUE;
+
+    "arr_bool_md"[0, 0] := TRUE;
+    "arr_bool_md"[0, 4] := TRUE;
+    "arr_bool_md"[1, 2] := TRUE;
+
+    "arr_udt"[0]."x" := 100;
+    "arr_udt"[0]."active" := TRUE;
+    "arr_udt"[1]."y" := -200;
+    "arr_udt"[2]."scale" := 2.5;
+
+    "name" := 'HelloS7';
+    "wname" := WSTRING#'MötörTest';
+    "stamp" := DTL#2026-07-20-12:34:56.789;
+END_DATA_BLOCK
