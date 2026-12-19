@@ -1,6 +1,26 @@
+//
+// Client.h
+//
+// Library: s7commplus
+// Package: Client
+// Module:  Client
+//
+// Symbolic access to S7-1200 and S7-1500 controllers.
+//
+// Copyright (c) 2026, Aleph ONE Software Engineering LLC.
+// Based on S7CommPlusDriver, copyright (c) 2023, Thomas Wiens. See NOTICE.
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#pragma once
+//
 
+
+#ifndef S7CP_Client_INCLUDED
+#define S7CP_Client_INCLUDED
+
+
+#include "s7cp/CpuMonitor.h"
+#include "s7cp/Errors.h"
+#include "s7cp/Export.h"
+#include "s7cp/Types.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -8,108 +28,157 @@
 #include <string>
 #include <vector>
 
-#include "s7cp/CpuMonitor.h"
-#include "s7cp/Errors.h"
-#include "s7cp/Export.h"
-#include "s7cp/Types.h"
 
 namespace s7cp {
 
-/// High-level S7comm-plus client: connect to an S7-1200/1500 PLC, browse the
-/// symbolic address book, and read/write optimized-datablock variables.
-///
-/// Targets TLS-secured firmware only (S7-1500 >= V2.9 / S7-1200 >= V4.5).
-/// Access-protected PLCs are supported via password legitimation on connect().
-class S7CP_API Client {
+
+class S7CP_API Client
+	/// Browses, reads and writes symbolic variables on S7-1200 and S7-1500
+	/// controllers, including optimized data blocks.
+	///
+	/// Requires TLS-capable firmware (S7-1500 V2.9 or S7-1200 V4.5 and later).
+	/// Operations that contact the PLC throw S7cpException on transport or
+	/// protocol errors.
+{
 public:
-    Client();
-    ~Client();
+	Client();
+		/// Creates a disconnected client.
 
-    Client(const Client&) = delete;
-    Client& operator=(const Client&) = delete;
+	~Client();
+		/// Closes the session and destroys the client.
 
-    /// Establish the full stack: TCP -> COTP -> InitSsl -> TLS 1.3 -> session
-    /// (CreateObject handshake + session setup). Reconnecting on an already
-    /// connected client tears the old session down first.
-    ///
-    /// If `password` is given and the PLC restricts access, performs password
-    /// legitimation, choosing the legacy (firmware V2.9-V3.0) or new AES-CBC
-    /// (>= V3.1) method from the reported firmware. A non-empty `username` uses
-    /// the new method's user/password login (requires firmware >= V3.1).
-    void connect(const std::string& host, uint16_t port = 102, int timeoutMs = 5000,
-                 const std::string& password = "", const std::string& username = "",
-                 const std::string& certificateSha256 = "");
+	Client(const Client&) = delete;
+		/// Copy construction is disabled.
 
-    /// Deletes the session object on the PLC (best effort - the session pool is
-    /// limited) and closes the connection.
-    void disconnect() noexcept;
-    bool isConnected() const noexcept;
+	Client& operator = (const Client&) = delete;
+		/// Copy assignment is disabled.
 
-    // --- browse ----------------------------------------------------------
-    /// Fetch the symbolic address book from the PLC. Always queries the PLC and
-    /// refreshes the cache that read/write resolve symbols against; call it
-    /// again after downloading a changed program to the PLC.
-    std::vector<VarInfo> browse();
-    std::vector<DatablockInfo> listDatablocks();
+	void connect(const std::string& host, uint16_t port = 102, int timeoutMs = 5000,
+		const std::string& password = "", const std::string& username = "",
+		const std::string& certificateSha256 = "");
+		/// Opens a TLS session, closing any previous connection. The timeout is
+		/// in milliseconds. Supply the SHA-256 fingerprint of the PLC
+		/// certificate even when the PLC requires no password.
+		///
+		/// If access is restricted, the client chooses the password login
+		/// method according to firmware. A user name requires firmware V3.1 or
+		/// later.
+		///
+		/// Throws S7cpException if connection, certificate verification or
+		/// authentication fails.
 
-    // --- read / write ----------------------------------------------------
-    /// Resolve symbols against the cached address book (built automatically on
-    /// first use) and read/write the values.
-    Value read(const std::string& symbol);
-    std::vector<Value> read(const std::vector<std::string>& symbols);
-    /// Like read(), but one unknown symbol or one item the PLC refuses does not
-    /// fail the others: each symbol gets its own ReadResult. Connection and
-    /// protocol errors still throw.
-    std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
-    uint32_t softDatatype(const std::string& symbol);
-    void write(const std::string& symbol, const Value& value);
-    /// Resolve and encode every item before the first SetMultiVariables.
-    /// A PLC rejection or transport error may leave some items written.
-    void write(const std::vector<WriteRequest>& requests);
+	void disconnect() noexcept;
+		/// Releases the PLC session on a best-effort basis and closes the
+		/// connection.
 
-    // --- liveness / access ----------------------------------------------
-    /// Effective protection level of the session (EffectiveProtectionLevel):
-    /// 1 = full access. A value > 1 means the PLC restricts access and requires
-    /// password legitimation (pass a password to connect()) for read/write.
-    /// Also serves as a cheap keep-alive round-trip; see ping().
-    uint32_t protectionLevel();
+	bool isConnected() const noexcept;
+		/// Returns whether the client has an open session without querying the
+		/// PLC.
 
-    /// True when the session has full access (protectionLevel() == 1).
-    bool hasFullAccess() { return protectionLevel() == 1; }
+	std::vector<VarInfo> browse();
+		/// Fetches the symbolic address book from the PLC and refreshes the
+		/// cache used for reads and writes. Call again after changing the PLC
+		/// program.
 
-    /// Cheap round-trip that keeps an idle session alive and confirms the PLC is
-    /// still responding. Throws if the session is gone. Returns the protection
-    /// level (same query as protectionLevel()).
-    uint32_t ping() { return protectionLevel(); }
+	std::vector<DatablockInfo> listDatablocks();
+		/// Returns the data blocks discovered on the PLC.
 
-    /// Session identity and current CPU station name. Empty fields are unavailable.
-    CpuInfo cpuInfo() const;
-    OperatingMode plcStatus();
-    CycleTimes cycleTimes();
-    /// Request a mode change once. Check plcStatus() for completion.
-    void plcStart();
-    void plcStop();
+	Value read(const std::string& symbol);
+		/// Resolves and reads a variable, loading the address book on first
+		/// use.
 
-    /// UTC system clock in nanoseconds since the Unix epoch.
-    std::chrono::nanoseconds getPLCDateTime();
-    void setPLCDateTime(std::chrono::nanoseconds utc);
+	std::vector<Value> read(const std::vector<std::string>& symbols);
+		/// Reads values in request order. Throws S7cpException if any item
+		/// fails.
 
-    // --- diagnostics (available after connect) --------------------------
-    /// TLS exporter secret ("EXPERIMENTAL_OMS", 32 bytes). Exposed for testing
-    /// the handshake and for the legitimation step.
-    std::array<uint8_t, 32> tlsExporterSecret() const;
+	std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
+		/// Returns a separate result for each symbol in request order. An
+		/// unknown or rejected symbol does not prevent reading the other
+		/// symbols. Connection and protocol errors still throw S7cpException.
 
-    /// Session id assigned by the PLC once the CreateObject handshake completed
-    /// (0 if no session is open).
-    uint32_t sessionId() const noexcept;
+	uint32_t softDatatype(const std::string& symbol);
+		/// Returns the Siemens data type identifier for the symbol.
 
-    /// EXPERIMENTAL (browse development): fetch the raw OMS type-info container
-    /// PDU. Will be replaced by a parsed browse() result.
-    std::vector<uint8_t> debugFetchTypeInfoContainer();
+	void write(const std::string& symbol, const Value& value);
+		/// Writes a value to the named variable.
+
+	void write(const std::vector<WriteRequest>& requests);
+		/// Resolves and encodes every item before sending the first write. A
+		/// PLC rejection or a transport error can leave some items written.
+
+	uint32_t protectionLevel();
+		/// Queries the effective protection level of this session. A value of
+		/// one means full access. Higher values indicate restricted access.
+
+	bool hasFullAccess();
+		/// Returns true if the current session has protection level one.
+
+	uint32_t ping();
+		/// Queries the protection level to keep an idle session alive. Throws
+		/// S7cpException if the PLC no longer responds.
+
+	CpuInfo cpuInfo() const;
+		/// Returns the session identity and queries the station name.
+		/// Unavailable fields are empty.
+
+	OperatingMode plcStatus();
+		/// Reads the operating mode from CPU diagnostics. Transitional states
+		/// retain their numeric codes.
+		///
+		/// Throws S7cpException if the session fails or the state is missing.
+
+	CycleTimes cycleTimes();
+		/// Reads cycle durations and configured limits from the execution unit.
+		///
+		/// Throws S7cpException if the CPU supplies incomplete or invalid
+		/// timings.
+
+	void plcStart();
+		/// Requests RUN once. Check plcStatus() to confirm the transition.
+
+	void plcStop();
+		/// Requests STOP once. Check plcStatus() to confirm the transition.
+
+	std::chrono::nanoseconds getPLCDateTime();
+		/// Reads the CPU system clock as UTC nanoseconds since the Unix epoch.
+
+	void setPLCDateTime(std::chrono::nanoseconds utc);
+		/// Sets the CPU system clock to the given UTC time in nanoseconds since
+		/// the Unix epoch.
+
+	std::array<uint8_t, 32> tlsExporterSecret() const;
+		/// Returns the session TLS exporter secret for authentication and
+		/// handshake tests. Keep this value confidential.
+
+	uint32_t sessionId() const noexcept;
+		/// Returns the session identifier assigned by the PLC, or zero if
+		/// disconnected.
+
+	std::vector<uint8_t> debugFetchTypeInfoContainer();
+		/// Fetches the raw type information container for protocol diagnostics.
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> _impl;
+	struct Impl;
+	std::unique_ptr<Impl> _impl;
 };
 
+
+//
+// inlines
+//
+inline bool Client::hasFullAccess()
+{
+	return protectionLevel() == 1;
+}
+
+
+inline uint32_t Client::ping()
+{
+	return protectionLevel();
+}
+
+
 } // namespace s7cp
+
+
+#endif // S7CP_Client_INCLUDED

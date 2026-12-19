@@ -1,16 +1,33 @@
+//
+// Export.h
+//
+// Library: s7commplus
+// Package: Core
+// Module:  Export
+//
+// Symbol visibility for the shared library.
+//
+// Copyright (c) 2026, Aleph ONE Software Engineering LLC.
+// Based on S7CommPlusDriver, copyright (c) 2023, Thomas Wiens. See NOTICE.
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#pragma once
+//
 
-// Visibility macro for the public API. The library builds with hidden
-// visibility by default; only S7CP_API-annotated symbols are exported. On
-// Windows this switches between dllexport (building s7cp) and dllimport
-// (consumers); S7CP_BUILDING is defined by the library target.
+
+#ifndef S7CP_Export_INCLUDED
+#define S7CP_Export_INCLUDED
+
+
 #if defined(_WIN32)
-#  if defined(S7CP_BUILDING)
-#    define S7CP_API __declspec(dllexport)
-#  else
-#    define S7CP_API __declspec(dllimport)
-#  endif
+	#if defined(S7CP_BUILDING)
+		#define S7CP_API __declspec(dllexport)
+	#else
+		#define S7CP_API __declspec(dllimport)
+	#endif
+#elif defined(S7CP_NO_GCC_API_ATTRIBUTE)
+	#define S7CP_API
 #else
-#  define S7CP_API __attribute__((visibility("default")))
+	#define S7CP_API __attribute__((visibility("default")))
 #endif
+
+
+#endif // S7CP_Export_INCLUDED
