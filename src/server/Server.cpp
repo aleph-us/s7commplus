@@ -12,6 +12,7 @@
 #include "s7cp/Errors.h"
 #include <atomic>
 #include <algorithm>
+#include <set>
 #include <openssl/err.h>
 
 namespace s7cp {
@@ -143,16 +144,23 @@ void variables(Model& model, uint16_t limit, const Request& req, ByteReader& r, 
     ByteWriter results, errors;
     {
         std::lock_guard<std::mutex> lock(model.mutex);
+        std::vector<Cell*> requested(count);
         for (uint32_t i = 0; i < count; ++i) {
             auto it = model.cells.find(addresses[i]);
             if (it == model.cells.end() || (write && !it->second.accepts(decoded[i]))) {
                 encodeU32(errors, i+1);
                 encodeU32(errors, 1);
-            } else if (write) {
-                it->second.bytes.swap(changes[i]);
             } else {
+                requested[i] = &it->second;
+                if (write) it->second.bytes.swap(changes[i]);
+            }
+        }
+        model.exchange(requested, write);
+        if (!write) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!requested[i]) continue;
                 encodeU32(results, i+1);
-                results.bytes(it->second.bytes);
+                results.bytes(requested[i]->bytes);
             }
         }
     }
@@ -314,16 +322,39 @@ void Server::serve(uintptr_t socket, const std::atomic<bool>& stopping) {
     Session(_impl->model, ++_impl->id, _impl->limit, socket, stopping).run(_impl->ctx.get());
 }
 
+void Server::bind(const std::vector<std::string>& names, Transfer transfer) {
+    auto& model = _impl->model;
+    std::lock_guard<std::mutex> lock(model.mutex);
+    if (!transfer || names.empty()) throw S7cpException(Error::Unsupported, "empty simulator binding");
+    std::vector<Cell*> cells;
+    std::set<Cell*> unique;
+    for (const auto& name : names) {
+        auto* cell = &model.find(name);
+        if (cell->transfer || !unique.insert(cell).second)
+            throw S7cpException(Error::Unsupported, "duplicate simulator binding: " + name);
+        cells.push_back(cell);
+    }
+    auto& group = model.groups.emplace_back(std::move(transfer));
+    for (size_t i = 0; i < cells.size(); ++i) {
+        cells[i]->transfer = &group;
+        cells[i]->index = i;
+    }
+}
+
 uint8_t Server::type(const std::string& name) const { return _impl->model.find(name).type; }
 
 s7cp::Value Server::get(const std::string& name) const {
     std::lock_guard<std::mutex> lock(_impl->model.mutex);
-    return _impl->model.find(name).get();
+    auto& cell = _impl->model.find(name);
+    if (cell.transfer) _impl->model.exchange({&cell}, false);
+    return cell.get();
 }
 
 void Server::set(const std::string& name, const s7cp::Value& value) {
     std::lock_guard<std::mutex> lock(_impl->model.mutex);
-    _impl->model.find(name).set(value);
+    auto& cell = _impl->model.find(name);
+    cell.set(value);
+    if (cell.transfer) _impl->model.exchange({&cell}, true);
 }
 
 } // namespace s7cp

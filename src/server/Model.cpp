@@ -197,6 +197,27 @@ Model::Model(const std::vector<Field>& dbs, uint16_t limit) {
     types = typeList.data();
 }
 
+void Model::exchange(const std::vector<Cell*>& requested, bool write) {
+    if (groups.empty()) return;
+    struct Batch {
+        std::vector<Cell*> cells;
+        std::vector<Server::Item> items;
+    };
+    std::map<const Server::Transfer*, Batch> batches;
+    for (auto* cell : requested) {
+        if (!cell || !cell->transfer) continue;
+        auto& batch = batches[cell->transfer];
+        batch.cells.push_back(cell);
+        batch.items.push_back({cell->index, write ? cell->get() : s7cp::Value{}});
+    }
+    for (auto& [transfer, batch] : batches) {
+        (*transfer)(write, batch.items.data(), batch.items.size());
+        if (!write)
+            for (size_t i = 0; i < batch.cells.size(); ++i)
+                batch.cells[i]->set(batch.items[i].value);
+    }
+}
+
 Cell& Model::find(const std::string& name) {
     auto it = symbols.find(name);
     if (it == symbols.end()) throw S7cpException(Error::Unsupported, "unknown simulator tag: " + name);

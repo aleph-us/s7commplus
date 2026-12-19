@@ -3,6 +3,7 @@
 
 #include "s7cp/Server.h"
 #include "proto/Decode.h"
+#include <list>
 #include <map>
 #include <mutex>
 
@@ -16,6 +17,8 @@ struct Cell {
     uint16_t capacity;
     bool writable;
     Bytes bytes;
+    const Server::Transfer* transfer = nullptr;
+    size_t index = 0;
     void set(const Value& value);
     Value get() const;
     bool accepts(const proto::DecodedValue& v) const;
@@ -27,6 +30,8 @@ struct Model {
     Bytes types;
     std::map<Address, Cell> cells;
     std::map<std::string, Cell*> symbols;
+    std::list<Server::Transfer> groups;
+    void exchange(const std::vector<Cell*>& requested, bool write);
     mutable std::mutex mutex;
     Cell& find(const std::string& name);
 };

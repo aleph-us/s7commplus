@@ -4,6 +4,7 @@
 #include "s7cp/Export.h"
 #include "s7cp/Types.h"
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace s7cp {
@@ -27,6 +28,14 @@ public:
     ~Server();
     std::string certificateSha256() const;
     void serve(uintptr_t socket, const std::atomic<bool>& stopping);
+    // Optional external storage for a group of symbols. One callback per
+    // group per request, under the model lock. Do not reenter the server.
+    // Index refers to the position in names. Fill values on read, consume
+    // them on write. Install before serving any connections.
+    struct Item { size_t index; Value value; };
+    using Transfer = std::function<void(bool write, Item* items, size_t count)>;
+    void bind(const std::vector<std::string>& names, Transfer transfer);
+
     uint8_t type(const std::string& name) const;
     Value get(const std::string& name) const;
     void set(const std::string& name, const Value& value);
