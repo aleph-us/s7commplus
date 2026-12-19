@@ -196,6 +196,25 @@ ValueStruct sessionVersion(const CpuInfo& info) {
     return version;
 }
 
+void writeCycles(ByteWriter& w, const CycleTimes& times) {
+    w.u8(elem::StartOfObject);
+    w.u32(ids::CpuExecUnit);
+    encodeU32(w, ids::CpuExecClass);
+    encodeU32(w, 0);
+    encodeU32(w, 0);
+    const auto attribute = [&](uint32_t id, std::chrono::nanoseconds duration) {
+        w.u8(elem::Attribute);
+        encodeU32(w, id);
+        encodeScalar(w, dtype::Timespan, duration.count(), 0);
+    };
+    attribute(ids::CycleLast, times.last);
+    attribute(ids::CycleShortest, times.shortest);
+    attribute(ids::CycleLongest, times.longest);
+    attribute(ids::CycleMinimum, times.minimum);
+    attribute(ids::CycleMonitoring, times.monitoring);
+    w.u8(elem::TerminatingObject);
+}
+
 void readCpu(const Server::Cpu& cpu, uint32_t session, const Request& req, ByteReader& r, ByteWriter& w) {
     const auto object = r.u32();
     require(r.u8() == dflags::AddressArray && r.u8() == dtype::UDInt && r.u8() == 1);
@@ -297,20 +316,24 @@ public:
                 switch (req.function) {
                     case func::Explore: {
                         const auto area = r.u32();
-                        // The two supported browse requests have different filters.
-                        require(area == ids::NativeObjectsThePLCProgramRid || area == ids::ObjectOMSTypeInfoContainer);
+                        // Accept only the specific filters and attributes supported here.
                         const bool db = area == ids::NativeObjectsThePLCProgramRid;
-                        const auto prefix = db ? buildListDatablocksExplore(req.seq, _session, 0)
-                                               : buildTypeInfoContainerExplore(req.seq, _session, 0);
+                        const bool cycles = area == ids::CpuExecUnit;
+                        require(db || cycles || area == ids::ObjectOMSTypeInfoContainer);
+                        const auto prefix = cycles ? buildCycleTimesExplore(req.seq, _session, 0)
+                            : db ? buildListDatablocksExplore(req.seq, _session, 0)
+                                 : buildTypeInfoContainerExplore(req.seq, _session, 0);
                         const auto n = prefix.size() - 6; // integrity id + five fill bytes
                         require(pdu.size() >= n+7 && std::equal(prefix.begin(), prefix.begin()+n, pdu.begin()+1));
                         r.skip(n+1-r.pos());
                         const auto id = decodeU32(r);
                         require(r.u32() == 0 && r.u8() == 0 && r.eof());
-                        req.reply(w);
+                        const bool unavailable = cycles && !_model.cpu.cycles;
+                        req.reply(w, unavailable ? 0x4000000000000000ULL : 0);
                         w.u32(area);
                         encodeU32(w, req.seq + id);
-                        w.bytes(db ? _model.databases : _model.types);
+                        if (!cycles) w.bytes(db ? _model.databases : _model.types);
+                        else if (!unavailable) writeCycles(w, _model.cpu.cycles());
                         break;
                     }
                     case func::GetMultiVariables:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "s7cp/CpuMonitor.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,14 +29,27 @@ std::vector<uint8_t> buildListDatablocksExplore(uint16_t sequenceNumber, uint32_
 std::vector<uint8_t> buildTypeInfoContainerExplore(uint16_t sequenceNumber, uint32_t sessionId,
                                                    uint32_t integrityId);
 
-struct ExploreResponse {
+/// Request only the five cycle attributes of the execution unit, without children.
+std::vector<uint8_t> buildCycleTimesExplore(uint16_t sequenceNumber, uint32_t sessionId,
+                                            uint32_t integrityId);
+
+struct ExploreHeader {
     uint16_t sequenceNumber = 0;
     uint64_t returnValue = 0;
     uint32_t exploreId = 0;
     uint32_t integrityId = 0;
-    std::vector<DatablockEntry> datablocks;
     bool hasError() const { return (returnValue & 0x4000000000000000ULL) != 0; }
 };
+
+struct ExploreResponse : ExploreHeader {
+    std::vector<DatablockEntry> datablocks;
+};
+
+struct CycleTimesResponse : ExploreHeader {
+    CycleTimes times;
+};
+
+CycleTimesResponse parseCycleTimesResponse(const std::vector<uint8_t>& pdu);
 
 /// Parse the datablock-list Explore response, keeping only datablock-class
 /// objects in the 0x8a0e area.

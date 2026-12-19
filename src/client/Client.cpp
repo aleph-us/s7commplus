@@ -80,6 +80,7 @@ void CpuMonitor::connect(const std::string& host, uint16_t port, int timeoutMs, 
 void CpuMonitor::disconnect() noexcept { _impl->transport.close(); }
 CpuInfo CpuMonitor::cpuInfo() const { return identity(_impl->transport); }
 OperatingMode CpuMonitor::plcStatus() { return currentMode(_impl->transport); }
+CycleTimes CpuMonitor::cycleTimes() { return _impl->transport.cycleTimes(); }
 uint32_t CpuMonitor::protectionLevel() { return protection(_impl->transport); }
 
 struct Client::Impl {
@@ -178,6 +179,7 @@ std::vector<VarInfo> Client::browse() {
 uint32_t Client::protectionLevel() { return protection(_impl->transport); }
 CpuInfo Client::cpuInfo() const { return identity(_impl->transport); }
 OperatingMode Client::plcStatus() { return currentMode(_impl->transport); }
+CycleTimes Client::cycleTimes() { return _impl->transport.cycleTimes(); }
 void Client::plcStart() { _impl->transport.requestMode(3); }
 void Client::plcStop() { _impl->transport.requestMode(1); }
 

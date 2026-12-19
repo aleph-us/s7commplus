@@ -2,6 +2,7 @@
 #pragma once
 
 #include "s7cp/Export.h"
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -12,6 +13,11 @@ struct CpuInfo {
     std::string orderNumber;
     std::string firmware;
     std::string station;
+};
+
+/// Program cycle statistics and configured limits from the execution unit.
+struct CycleTimes {
+    std::chrono::nanoseconds last{}, shortest{}, longest{}, minimum{}, monitoring{};
 };
 
 // Retain other states verbatim. Losing a session is an error, never STOP.
@@ -31,6 +37,7 @@ public:
     void disconnect() noexcept;
     CpuInfo cpuInfo() const;
     OperatingMode plcStatus();
+    CycleTimes cycleTimes();
     uint32_t protectionLevel();
 
 private:

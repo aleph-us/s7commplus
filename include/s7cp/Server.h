@@ -46,6 +46,7 @@ public:
         std::function<bool(bool)> setRunning;
         std::function<int64_t()> time;
         std::function<bool(int64_t)> setTime;
+        std::function<CycleTimes()> cycles{}; // optional for symbolic-only simulators
     };
     void bindCpu(Cpu cpu);
 

@@ -113,7 +113,14 @@ constexpr uint32_t FilterValue = 1251;
 constexpr uint32_t CpuDevice = 50;
 constexpr uint32_t CpuSystemTime = 2415;
 constexpr uint32_t CpuSetTime = 2421;
+constexpr uint32_t CpuExploreRoot = 48;
 constexpr uint32_t CpuExecUnit = 52;
+constexpr uint32_t CpuExecClass = 2179;
+constexpr uint32_t CycleMonitoring = 2171;
+constexpr uint32_t CycleMinimum = 2172;
+constexpr uint32_t CycleLongest = 2173;
+constexpr uint32_t CycleShortest = 2174;
+constexpr uint32_t CycleLast = 2175;
 constexpr uint32_t OperatingStateRequest = 2167;
 // The request enum (STOP=1, RUN=3) differs from the diagnostic
 // status (STOP=4, RUN=8). Attribute 2168 can stay at 3 in STOP.

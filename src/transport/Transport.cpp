@@ -411,6 +411,20 @@ const std::string& Transport::deviceVersion() const {
     return _deviceVersion;
 }
 
+CycleTimes Transport::cycleTimes() {
+    if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
+    const auto integrityId = ++_integrityId;
+    const auto seq = nextSequenceNumber();
+    sendPdu(static_cast<uint8_t>(frame::Version::V2),
+            proto::buildCycleTimesExplore(seq, _sessionId, integrityId));
+    const auto resp = proto::parseCycleTimesResponse(recvPdu());
+    verifyResponse("Explore(cycle times)", seq, integrityId,
+                   resp.sequenceNumber, resp.integrityId, true);
+    if (resp.hasError())
+        throw S7cpException(Error::PlcError, "PLC rejected cycle diagnostics");
+    return resp.times;
+}
+
 proto::DecodedValue Transport::cpuAttribute(uint32_t address) {
     return readAttribute(proto::ids::CpuExecUnit, address).value;
 }

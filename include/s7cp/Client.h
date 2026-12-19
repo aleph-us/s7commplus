@@ -85,6 +85,7 @@ public:
     /// Session identity and current CPU station name. Empty fields are unavailable.
     CpuInfo cpuInfo() const;
     OperatingMode plcStatus();
+    CycleTimes cycleTimes();
     /// Request a mode change once. Check plcStatus() for completion.
     void plcStart();
     void plcStop();

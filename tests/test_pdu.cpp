@@ -5,6 +5,7 @@
 // verify byte-level equivalence with the protocol, not self-consistency.
 
 #include "TestHarness.h"
+#include "s7cp/Errors.h"
 
 #include "core/ByteBuffer.h"
 #include "proto/CreateObject.h"
@@ -289,6 +290,49 @@ TEST_CASE(pdu_create_object_response_parse_and_extract) {
     std::vector<uint8_t> value = extractAttributeValue(
         kCreateObjectResponse, resp.objectTreeOffset, ids::ServerSessionVersion);
     CHECK_EQ(value, kSessionVersionValue);
+}
+
+TEST_CASE(pdu_explore_cycles) {
+    // Nonrecursive Explore. Only one zero separates ExploreParents and the
+    // attribute count. An extra filter byte causes a fatal PLC SystemEvent.
+    const std::vector<uint8_t> request = {
+        0x31, 0x00, 0x00, 0x04, 0xbb, 0x00, 0x00, 0x00, 0x07, 0x70, 0x00, 0x10,
+        0x3d, 0x34, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05,
+        0x90, 0x7b, 0x90, 0x7c, 0x90, 0x7d, 0x90, 0x7e, 0x90, 0x7f, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    CHECK_EQ(buildCycleTimesExplore(7, kSession, 4), request);
+
+    // S7-1500, PLCSIM Advanced V7. The Explore id differs from the object RID.
+    const std::vector<uint8_t> response = {
+        0x02, 0x32, 0x00, 0x00, 0x04, 0xbb, 0x00, 0x00, 0x00, 0x07, 0x34, 0x00,
+        0x00, 0x00, 0x00, 0x30, 0x0b, 0xa1, 0x00, 0x00, 0x00, 0x34, 0x91, 0x03,
+        0x30, 0x92, 0x59, 0x06, 0xa3, 0x90, 0x7b, 0x00, 0x11, 0x80, 0xc7, 0xc3,
+        0xa3, 0x00, 0xa3, 0x90, 0x7c, 0x00, 0x11, 0xbd, 0x84, 0x40, 0xa3, 0x90,
+        0x7d, 0x00, 0x11, 0x84, 0xa1, 0xc2, 0x56, 0xa3, 0x90, 0x7e, 0x00, 0x11,
+        0xbd, 0xa4, 0x23, 0xa3, 0x90, 0x7f, 0x00, 0x11, 0xbf, 0xd1, 0x68, 0xa2,
+        0x00, 0x00, 0x00, 0x00
+    };
+    auto resp = parseCycleTimesResponse(response);
+    CHECK_EQ(resp.sequenceNumber, 7);
+    CHECK_EQ(resp.integrityId, 11u);
+    CHECK_EQ(resp.times.monitoring.count(), 150000000);
+    CHECK_EQ(resp.times.minimum.count(), 1000000);
+    CHECK_EQ(resp.times.longest.count(), 8937814);
+    CHECK_EQ(resp.times.shortest.count(), 1004067);
+    CHECK_EQ(resp.times.last.count(), 1042664);
+
+    const auto rejects = [&](size_t pos, uint8_t replacement, Error expected) {
+        auto broken = response;
+        broken[pos] = replacement;
+        try { parseCycleTimesResponse(broken); }
+        catch (const S7cpException& e) { return e.error() == expected; }
+        return false;
+    };
+    CHECK(rejects(21, 0x32, Error::ProtocolError)); // wrong object
+    CHECK(rejects(65, 0x7e, Error::ProtocolError)); // duplicate shortest
+    CHECK(rejects(67, dtype::LInt, Error::ProtocolError)); // incorrect units
+    CHECK(rejects(63, elem::TerminatingObject, Error::PlcError)); // missing last
 }
 
 TEST_CASE(pdu_explore_datablocks_response_parse) {

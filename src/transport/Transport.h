@@ -53,6 +53,7 @@ public:
     void close() noexcept;
     const std::string& deviceVersion() const;
     proto::DecodedValue cpuAttribute(uint32_t address);
+    CycleTimes cycleTimes();
     proto::DecodedValue deviceAttribute(uint32_t address);
     void setTime(int64_t nanos);
     void requestMode(int32_t mode);

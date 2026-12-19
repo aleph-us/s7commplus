@@ -35,7 +35,7 @@ the new AES-CBC method (firmware V3.1 and newer) are selected automatically
 from the firmware the PLC reports. A user name selects the login with user
 management (firmware V3.1 and newer).
 
-## CPU information, mode and clock
+## CPU information, cycle times, mode and clock
 
 The Plus client uses the same pinned TLS session for CPU requests and
 symbolic access. On the POCO side, call `S7PlusClient::cpuInfo()` for
@@ -43,6 +43,12 @@ the order number, firmware and station name. `plcStatus()` reads the
 current operating mode from CPU diagnostics. An intermediate mode maps
 to `PLCStatus::Unknown`. A failed request raises a client exception.
 `ping()` reports the effective session protection level.
+
+Call `cycleTimes()` on either client to read the last, shortest and longest
+program cycles and the configured minimum and monitoring time. One
+nonrecursive Explore request selects the five execution unit attributes.
+The durations use `std::chrono::nanoseconds`. Missing timings raise an exception
+so a failed read cannot be mistaken for a zero-duration cycle.
 
 `plcStop()` and `plcStart()` each submit one request. Check `plcStatus()`
 to confirm the transition. Acknowledgment alone does not establish the
@@ -57,8 +63,9 @@ uses `Poco::DateTime` with microsecond precision. The underlying
 Watch uses the separate read-only `s7cp::CpuMonitor` interface. Set
 `s7.protocol` to `s7plus` and enter the independently verified SHA-256
 certificate fingerprint in `s7.certificateSha256`. Watch identifies the
-station and collects operating mode and protection. Classic S7 remains the
-default and retains its existing SZL modules.
+station and collects operating mode and protection. The S7_Cycle module
+displays fractional milliseconds and alerts when the longest cycle exceeds
+80% or 95% of the monitoring time. Classic S7 remains the default.
 
 The [opt-in PLCSIM exercise](../testsuite/plcsim/README.md) covers
 operating mode and clock changes. These operations were verified on an
