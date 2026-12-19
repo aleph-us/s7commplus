@@ -2,12 +2,14 @@
 #include "transport/Transport.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <regex>
 
 #include "core/ByteBuffer.h"
 #include "proto/CreateObject.h"
+#include "proto/Constants.h"
 #include "proto/Decode.h"
 #include "proto/DeleteObject.h"
 #include "proto/InitSsl.h"
@@ -176,6 +178,7 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
     if (co.objectIds.empty())
         throw S7cpException(Error::SessionError, "CreateObjectResponse carried no session id");
     _sessionId = co.sessionId();
+    if (co.objectIds.size() >= 2) _container = co.objectIds[1];
     TRACE("CreateObject ok: sessionId=0x%08x (%zu object ids)", _sessionId, co.objectIds.size());
 
     // Step 6: SetMultiVariables session setup - echo the ServerSessionVersion
@@ -309,6 +312,11 @@ void Transport::close() noexcept {
     // Reset all per-session state so the next connect() starts clean.
     _reasm = core::frame::Reassembler{};
     _rxBuf.clear();
+    _container = 0;
+    _nextRelation = 0x7fffc001;
+    _subscriptions.clear();
+    _pending.clear();
+    _queuedBytes = 0;
     _deviceVersion.clear();
     _sequenceNumber = 0;
     _sessionId = 0;
@@ -677,7 +685,122 @@ void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& pay
         _tls->send(chunk);
 }
 
-std::vector<uint8_t> Transport::recvPdu() {
+uint32_t Transport::subscribe(std::vector<VarInfo> tags, uint16_t cycleMs)
+{
+	if (!_sessionId) throw S7cpException(Error::NotConnected, "No open session");
+	if (!_container || _subscriptions.size() >= proto::maxSubscriptions)
+		throw S7cpException(Error::Unsupported, "No subscription slot available");
+	const auto seq = nextSequenceNumber();
+	sendPdu(2, proto::createSubscription(seq, _sessionId, _container, ++_integrityIdSet,
+		_nextRelation++, tags, cycleMs));
+	const auto response = proto::parseCreateObjectResponse(recvPdu());
+	if (response.sequenceNumber != seq) throw S7cpException(Error::SessionError, "Wrong subscription response");
+	if (response.returnValue || !response.sessionId())
+		throw S7cpException(Error::PlcError, "Subscription rejected by PLC (" + std::to_string(response.returnValue) + ")");
+	const auto id = response.objectIds.front();
+	if (!_subscriptions.emplace(id, Subscription{std::move(tags)}).second)
+		throw S7cpException(Error::SessionError, "Duplicate subscription identifier");
+	return id;
+}
+
+
+namespace {
+
+
+uint32_t notificationId(const std::vector<uint8_t>& pdu)
+{
+	core::ByteReader r(pdu);
+	if (r.u8() != 2 || r.u8() != proto::opcode::Notification)
+		throw S7cpException(Error::ProtocolError, "Expected a notification");
+	return r.u32();
+}
+
+
+} // namespace
+
+
+void Transport::unsubscribe(uint32_t id)
+{
+	if (!_subscriptions.count(id)) throw S7cpException(Error::Unsupported, "Unknown subscription");
+	const auto seq = nextSequenceNumber();
+	const auto integrity = ++_integrityIdSet;
+	sendPdu(2, proto::buildDeleteObject(seq, _sessionId, integrity, id));
+	const auto response = proto::parseDeleteObjectResponse(recvPdu(), true);
+	verifyResponse("DeleteObject(subscription)", seq, integrity, response.sequenceNumber, response.integrityId, true);
+	if (response.hasError() || response.deleteObjectId != id)
+		throw S7cpException(Error::PlcError, "PLC did not delete subscription");
+	_subscriptions.erase(id);
+	std::erase_if(_pending, [&](const auto& pdu)
+	{
+		if (notificationId(pdu) != id) return false;
+		_queuedBytes -= pdu.size();
+		return true;
+	});
+}
+
+
+bool Transport::waitNotification(Notification& result, int timeoutMs)
+{
+	if (!_sessionId) throw S7cpException(Error::NotConnected, "No open session");
+	if (_subscriptions.empty() || timeoutMs < 0)
+		throw S7cpException(Error::Unsupported, "Expected an active subscription and nonnegative timeout");
+	std::vector<uint8_t> pdu;
+	if (_pending.empty())
+	{
+		pdu = receive(timeoutMs);
+		if (pdu.empty()) return false;
+	}
+	else
+	{
+		pdu = std::move(_pending.front());
+		_pending.pop_front();
+		_queuedBytes -= pdu.size();
+	}
+	const auto id = notificationId(pdu);
+	const auto it = _subscriptions.find(id);
+	if (it == _subscriptions.end()) throw S7cpException(Error::ProtocolError, "Unrecognized subscription");
+	auto& state = it->second;
+	uint8_t tick = 0;
+	auto next = proto::parseNotification(pdu, state.tags, tick);
+	next.gap = state.received && next.sequence != state.sequence + 1;
+	state.sequence = next.sequence;
+	state.received = true;
+
+	// Renew while the previous credit window still has one delivery left.
+	// Credit ticks wrap modulo 255, independently of the sequence number.
+	if ((state.limit + 255 - tick) % 255 <= 1)
+	{
+		const auto limit = static_cast<uint8_t>((state.limit + 5) % 255);
+		ByteWriter credit;
+		proto::encodeScalar(credit, proto::dtype::Int, limit, 0);
+		sendPdu(2, proto::buildSetVariable(nextSequenceNumber(), _sessionId, id, ++_integrityIdSet,
+			proto::creditLimitId, credit.data(), false));
+		state.limit = limit;
+	}
+	result = std::move(next);
+	return true;
+}
+
+
+
+std::vector<uint8_t> Transport::recvPdu()
+{
+	for (;;)
+	{
+		auto pdu = receive(-1);
+		if (pdu.size() < 2 || pdu[1] != proto::opcode::Notification) return pdu;
+		if (_pending.size() >= 256 || _queuedBytes + pdu.size() > 8 * 1024 * 1024)
+			throw S7cpException(Error::SessionError, "Notification queue full. Reconnect and resubscribe.");
+		_queuedBytes += pdu.size();
+		_pending.push_back(std::move(pdu));
+	}
+}
+
+
+std::vector<uint8_t> Transport::receive(int timeoutMs)
+{
+    using namespace std::chrono;
+    const auto end = steady_clock::now() + milliseconds(timeoutMs);
     if (!_tls) throw S7cpException(Error::NotConnected, "TLS not active");
     // The decrypted TLS payload is a byte stream of self-describing S7comm+
     // chunks (0x72|ver|len(2)|data[len]); the trailer is a chunk with len 0.
@@ -718,6 +841,11 @@ std::vector<uint8_t> Transport::recvPdu() {
                 continue;
             }
             return pdu;
+        }
+        if (timeoutMs >= 0 && !_tls->pending())
+        {
+            const auto left = std::max<int64_t>(0, ceil<milliseconds>(end - steady_clock::now()).count());
+            if (!_sock.readable(static_cast<int>(left))) return {};
         }
         std::vector<uint8_t> plain = _tls->recv();
         _rxBuf.insert(_rxBuf.end(), plain.begin(), plain.end());

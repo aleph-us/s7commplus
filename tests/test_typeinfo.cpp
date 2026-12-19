@@ -93,6 +93,19 @@ TEST_CASE(typeinfo_container_parse_blocks) {
     CHECK_EQ(s.offset.relationId, uint32_t(0x92000abc));
 }
 
+TEST_CASE(typeinfo_exposes_DTL_and_members)
+{
+	auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
+	blocks[0].variables[1].softdatatype = 67;
+	blocks[0].variables[1].offset.relationId = 0x02000043;
+	blocks[1].relationId = 0x02000043;
+	const auto vars = expandSymbols(blocks, 0x92000001);
+	checkVar(vars, 1, ".s", {10}, 67);
+	checkVar(vars, 2, ".s.m1", {10, 1}, kInt);
+	checkVar(vars, 3, ".s.m2", {10, 2}, kBool);
+}
+
+
 TEST_CASE(typeinfo_expand_nested_symbols) {
     auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
     auto vars = expandSymbols(blocks, 0x92000001);

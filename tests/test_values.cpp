@@ -8,6 +8,7 @@
 #include "TestHarness.h"
 
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -18,6 +19,7 @@
 #include "core/Vlq.h"
 #include "proto/Decode.h"
 #include "proto/ObjectModel.h"
+#include "proto/TagValue.h"
 #include "proto/Value.h"
 
 using namespace s7cp;
@@ -436,4 +438,84 @@ TEST_CASE(values_timespan_timestamp_edges) {
     CHECK_EQ(dv.datatype, dtype::Timestamp);
     CHECK_EQ(static_cast<uint64_t>(dv.i), static_cast<uint64_t>(INT64_MAX));
     CHECK(r.eof());
+}
+
+
+namespace {
+
+
+s7cp::proto::DecodedValue calendarWire(s7cp::ValueType type, int64_t ns)
+{
+	s7cp::Value value;
+	value.type = type;
+	value.i = ns;
+	s7cp::core::ByteWriter writer;
+	s7cp::tag::encodeCalendar(writer, value, type == s7cp::ValueType::DTL ? 67 : 14, 0x0102030405060708ULL);
+	s7cp::core::ByteReader reader(writer.data());
+	return s7cp::proto::decodeValue(reader);
+}
+
+
+template <class F>
+bool rejectsCalendar(F operation)
+{
+	try
+	{
+		operation();
+		return false;
+	}
+	catch (const s7cp::S7cpException&)
+	{
+		return true;
+	}
+}
+
+
+} // namespace
+
+
+TEST_CASE(calendarPackedDTL)
+{
+	using namespace std::chrono;
+	using s7cp::ValueType;
+	using s7cp::tag::decodeTag;
+	const auto ns = (sys_days(2024y/February/29) + 12h + 34min + 56s + 123456789ns).time_since_epoch().count();
+	auto dtl = calendarWire(ValueType::DTL, ns);
+	CHECK_EQ(dtl.packedInterfaceTimestamp, 0x0102030405060708ULL);
+	CHECK_EQ(dtl.blob, std::vector<uint8_t>({7, 232, 2, 29, 5, 12, 34, 56, 7, 91, 205, 21}));
+	CHECK_EQ(decodeTag(dtl, 67).i, ns);
+	CHECK_EQ(decodeTag(calendarWire(ValueType::DTL, 0), 67).i, 0);
+	auto end = calendarWire(ValueType::DTL, nanoseconds::max().count());
+	CHECK_EQ(decodeTag(end, 67).i, nanoseconds::max().count());
+	++end.blob[7];
+	CHECK(rejectsCalendar([&] { decodeTag(end, 67); }));
+	dtl.blob[3] = 30;
+	CHECK(rejectsCalendar([&] { decodeTag(dtl, 67); }));
+	dtl.blob.pop_back();
+	CHECK(rejectsCalendar([&] { decodeTag(dtl, 67); }));
+	CHECK(rejectsCalendar([] { calendarWire(ValueType::DTL, -1); }));
+}
+
+
+TEST_CASE(calendarDateAndTime)
+{
+	using namespace std::chrono;
+	using s7cp::ValueType;
+	using s7cp::tag::decodeTag;
+	const auto begin = duration_cast<nanoseconds>(sys_days(1990y/January/1).time_since_epoch()).count();
+	const auto end = duration_cast<nanoseconds>((sys_days(2090y/January/1) - 1ms).time_since_epoch()).count();
+	for (auto ns: {begin, end})
+		CHECK_EQ(decodeTag(calendarWire(ValueType::DateAndTime, ns), 14).i, ns);
+	const auto ns = duration_cast<nanoseconds>((sys_days(1999y/December/31) + 23h + 59min + 58s + 123ms).time_since_epoch()).count();
+	auto dt = calendarWire(ValueType::DateAndTime, ns);
+	const uint8_t expected[] = {0x99, 0x12, 0x31, 0x23, 0x59, 0x58, 0x12, 0x36};
+	CHECK_EQ(dt.elements.size(), 8u);
+	for (size_t i = 0; i < 8; ++i) CHECK_EQ(dt.elements.at(i).i, expected[i]);
+	dt.elements[7].i = 0x30; // weekday omitted by some producers
+	CHECK_EQ(decodeTag(dt, 14).i, ns);
+	dt.elements[1].i = 0x0A;
+	CHECK(rejectsCalendar([&] { decodeTag(dt, 14); }));
+	CHECK(rejectsCalendar([&] { calendarWire(ValueType::DateAndTime, begin + 1); }));
+	CHECK(rejectsCalendar([&] { calendarWire(ValueType::DateAndTime, begin - 1000000); }));
+	CHECK(rejectsCalendar([&] { calendarWire(ValueType::DateAndTime, end + 1000000); }));
 }

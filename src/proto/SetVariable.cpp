@@ -18,7 +18,7 @@ constexpr uint8_t kSetVariableTransportFlags = 0x34;
 
 std::vector<uint8_t> buildSetVariable(uint16_t sequenceNumber, uint32_t sessionId,
                                       uint32_t inObjectId, uint32_t integrityId,
-                                      uint32_t address, const std::vector<uint8_t>& value) {
+                                      uint32_t address, const std::vector<uint8_t>& value, bool expectReply) {
     ByteWriter w;
     w.u8(opcode::Request);
     w.u16(0);
@@ -26,7 +26,7 @@ std::vector<uint8_t> buildSetVariable(uint16_t sequenceNumber, uint32_t sessionI
     w.u16(0);
     w.u16(sequenceNumber);
     w.u32(sessionId);
-    w.u8(kSetVariableTransportFlags);
+    w.u8(expectReply ? kSetVariableTransportFlags : 0x74);
 
     // Request set
     w.u32(inObjectId);

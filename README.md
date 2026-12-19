@@ -115,8 +115,63 @@ The password and user name come from the environment variables
 `S7CP_PASSWORD` and `S7CP_USERNAME`. `S7CP_TRACE=1` prints a protocol trace to
 stderr.
 
-## Limitations
+## Calendar tags and structure members
 
-- Packed system types (DTL, DATE_AND_TIME) and arrays of Struct are not
-  writable.
-- No subscriptions or alarms: values are polled.
+Read and write a complete `DTL` or `DATE_AND_TIME` using `Value::i` in
+nanoseconds from midnight on 1970-01-01 on the PLC calendar. No time zone
+conversion is applied. This is independent of the CPU clock operations.
+Use `ValueType::DTL` or `ValueType::DateAndTime` to match the destination.
+
+```cpp
+auto stamp = client.read("Line.Stamp");
+if (stamp.type == s7cp::ValueType::DTL)
+{
+    stamp.i = 1709164800123456789LL;
+    client.write("Line.Stamp", stamp);
+}
+```
+
+DTL supports nanoseconds through 2262-04-11 23:47:16.854775807. A write
+first reads the packed interface timestamp from the same tag. DATE_AND_TIME
+requires exact milliseconds in 1990 through 2089. Invalid dates, precision
+loss and out-of-range writes are errors.
+
+For arrays of structures, use individual symbols such as
+`Line.Stands[3].Speed`. One write request can batch multiple members.
+Whole-array structure transfers and atomic multi-member writes are unsupported.
+
+## Change and alarm subscriptions
+
+On a connected client, subscribe to changes and alarm transitions independently.
+Call `waitNotification` to receive the next delivery on either subscription.
+
+```cpp
+const auto values = client.subscribe({"Line.Count", "Line.Stamp"}, 100);
+const auto alarms = client.subscribeAlarms();
+s7cp::Notification event;
+while (client.waitNotification(event, 1000))
+{
+    // Check event.gap before consuming the next update.
+    // Inspect event.changes by symbol and event.alarms by alarm ID.
+}
+client.unsubscribe(values);
+client.unsubscribe(alarms);
+```
+
+The PLC samples at the requested interval in milliseconds. Transitions
+between samples can be missed. Each change includes a value or an individual
+read error. Alarm deliveries include transition, identifiers, state and
+available localized texts. Alarm acknowledgement is outside this API.
+
+The wait returns false on idle timeout. Transport failures throw. Calls on
+one session must be serialized. Replies to ordinary reads and writes can
+arrive interleaved with notifications, which are queued until consumed.
+Consume deliveries regularly to renew credits. The client limits a session
+to 16 subscriptions, 1024 symbols per subscription and a pending queue of
+256 deliveries or 8 MiB. The PLC may impose lower limits. Reconnect and
+resubscribe after losing the session. A new session starts with an empty queue.
+
+PLCSIM Advanced V7 with the S7-1500 test program verified a full DTL
+round trip, change delivery across credit renewal, and alarm registration
+and removal. The test program lacks a DATE_AND_TIME tag and did not emit
+an alarm. The bundled simulator tests cover those payloads.

@@ -32,6 +32,8 @@ using namespace proto;
 using core::ByteWriter;
 using core::vlq::encodeU32;
 
+constexpr uint64_t dtlInterface = 0x10ff4ad6dfd5774cULL;
+
 void check(bool ok, const std::string& name)
 {
 	if (!ok) throw S7cpException(Error::Unsupported, "invalid simulator declaration: " + name);
@@ -154,7 +156,7 @@ struct Schema
 				check(!type, f.name);
 				oi.relationId = add(f, depth + 1, instances * count);
 				oi.kind = !rank ? OffsetInfo::Struct : rank == 1 ? OffsetInfo::Struct1Dim : OffsetInfo::StructMDim;
-				type = 67;
+				type = softdt::Struct;
 			}
 			else
 			{
@@ -164,7 +166,7 @@ struct Schema
 					if (!rank) oi.kind = OffsetInfo::String;
 				}
 				else
-					check(softDatatypeToDatatype(type) != 0, f.name);
+					check(tag::isCalendar(type) || softDatatypeToDatatype(type) != 0, f.name);
 				remaining -= instances * count;
 				if (type == softdt::Bool) type = softdt::BBool;
 				fields.emplace(nextId, &f);
@@ -183,7 +185,9 @@ struct Schema
 void Cell::set(const s7cp::Value& value)
 {
 	ByteWriter w;
-	if (tag::isStringSdt(type))
+	if (tag::isCalendar(type))
+		tag::encodeCalendar(w, value, type, dtlInterface);
+	else if (tag::isStringSdt(type))
 		tag::encodeString(w, value.s, type == softdt::WString, capacity);
 	else
 		encodeScalar(w, softDatatypeToDatatype(type), value.i, value.d);
@@ -195,13 +199,26 @@ s7cp::Value Cell::get() const
 {
 	core::ByteReader r(bytes);
 	const auto v = decodeValue(r);
-	return tag::isStringSdt(type) ? tag::stringFromArray(v, type == softdt::WString) : tag::toPublicValue(v);
+	return tag::decodeTag(v, type);
 }
 
 
 bool Cell::accepts(const DecodedValue& v) const
 {
 	if (!writable) return false;
+	if (tag::isCalendar(type))
+	{
+		if (type == softdt::DTL && v.packedInterfaceTimestamp != dtlInterface) return false;
+		try
+		{
+			tag::decodeTag(v, type);
+			return true;
+		}
+		catch (const S7cpException&)
+		{
+			return false;
+		}
+	}
 	if (!tag::isStringSdt(type)) return !v.flags && v.datatype == softDatatypeToDatatype(type);
 	return v.flags == dflags::Array && v.datatype == (type == softdt::WString ? dtype::UInt : dtype::USInt) &&
 		   v.elements.size() >= 2 && v.elements.size() <= size_t(capacity) + 2 && v.elements[0].i == capacity &&
@@ -256,7 +273,14 @@ Model::Model(const std::vector<Field>& dbs, uint16_t limit)
 			path.insert(path.end(), leaf.lids.begin(), leaf.lids.end());
 			auto [it, inserted] = cells.emplace(path, Cell{leaf.softdatatype, f.capacity, f.writable, {}});
 			check(inserted && symbols.emplace(db.name + leaf.name, &it->second).second, leaf.name);
-			it->second.set({});
+			s7cp::Value initial;
+			if (leaf.softdatatype == softdt::DTL) initial.type = ValueType::DTL;
+			if (leaf.softdatatype == softdt::DateAndTime)
+			{
+				initial.type = ValueType::DateAndTime;
+				initial.i = 631152000000000000LL; // 1990-01-01
+			}
+			it->second.set(initial);
 		}
 	}
 	databases = dbList.data();

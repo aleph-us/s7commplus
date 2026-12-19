@@ -18,6 +18,7 @@
 
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -43,19 +44,22 @@ enum class ValueType
 	String, /// Character string.
 	Blob,   /// Raw bytes.
 	Array,  /// Elements of a single type.
-	Struct  /// Named members or a packed system type.
+	Struct, /// Named members or a packed system type.
+	DateAndTime, /// DATE_AND_TIME with millisecond resolution.
+	DTL     /// DTL with nanosecond resolution.
 };
 
 
 struct Value
-	/// A PLC value. The type selects the payload. Packed system types such as
-	/// DTL use the byte vector.
+	/// A PLC value. The type selects the payload.
 {
 	ValueType type = ValueType::Null;
 		/// Type of the stored value.
 
 	int64_t i = 0;
-		/// Integer or Boolean payload.
+		/// Integer or Boolean payload. For DateAndTime and DTL, nanoseconds
+		/// since 1970-01-01 00:00:00 on the PLC calendar, without time zone
+		/// conversion. DATE_AND_TIME writes must be exact milliseconds.
 
 	double d = 0.0;
 		/// Floating point payload.
@@ -119,6 +123,69 @@ struct ReadResult
 
 	std::string message;
 		/// Description of the failure, if any.
+};
+
+
+struct Alarm
+	/// One PLC alarm transition. Texts are keyed by Windows language ID.
+{
+	enum class Transition
+		/// Transition reported by the PLC.
+	{
+		Unknown, /// A state update without a transition.
+		Coming,  /// The condition became active.
+		Going    /// The condition cleared.
+	};
+
+	uint64_t id = 0;
+		/// CPU alarm identifier.
+
+	std::string name;
+		/// Symbolic alarm name, when supplied.
+
+	Transition transition = Transition::Unknown;
+		/// Reported transition.
+
+	uint16_t domain = 0;
+		/// Alarm domain.
+
+	uint8_t states = 0;
+		/// PLC state bit field.
+
+	int32_t messageType = 0;
+		/// Message type.
+
+	uint32_t counter = 0;
+		/// Alarm sequence counter.
+
+	uint64_t timestampNs = 0;
+		/// Transition time in UTC nanoseconds since 1970, or zero if absent.
+
+	std::map<uint16_t, std::string> texts;
+		/// UTF-8 alarm texts supplied with the transition.
+};
+
+
+struct Notification
+	/// A single delivery on a subscription. Sequence numbers are per subscription.
+{
+	uint32_t subscription = 0;
+		/// Identifier returned when subscribing.
+
+	uint32_t sequence = 0;
+		/// Sequence number sent by the PLC.
+
+	bool gap = false;
+		/// The sequence skipped one or more deliveries.
+
+	uint64_t timestampUs = 0;
+		/// PLC send time in UTC microseconds since 1970, or zero if absent.
+
+	std::map<std::string, ReadResult> changes;
+		/// Initial readings or changed symbols, including per-item errors.
+
+	std::vector<Alarm> alarms;
+		/// Incoming or cleared alarms sent with this delivery.
 };
 
 

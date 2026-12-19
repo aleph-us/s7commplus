@@ -37,6 +37,11 @@ public:
     /// Receive and decrypt application data. Blocks for at least one TPDU and
     /// returns whatever plaintext OpenSSL yields.
     std::vector<uint8_t> recv();
+    bool pending() const
+        /// Returns whether OpenSSL can supply more buffered plaintext.
+    {
+        return SSL_pending(_ssl) > 0;
+    }
 
     /// TLS exporter secret with label "EXPERIMENTAL_OMS" (32 bytes), consumed by
     /// the S7comm+ legitimation step.

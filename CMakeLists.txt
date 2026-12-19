@@ -41,6 +41,8 @@ set(SRCS
 	src/proto/TypeInfo.cpp
 	src/client/Client.cpp
 	src/proto/TagValue.cpp
+	src/proto/Calendar.cpp
+	src/proto/Subscription.cpp
 	src/server/Server.cpp
 	src/server/Model.cpp
 )

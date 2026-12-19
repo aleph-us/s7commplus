@@ -326,7 +326,10 @@ struct Expander {
             // Struct / UDT / system type (DTL, IEC_TIMER, ...) / FB instance:
             // contents live in the related block. If it's missing, the node
             // itself stays a leaf (packed system types read as one value).
-            if (!expandInto(oi.relationId, name, path, depth + 1))
+            // Preserve the complete packed DTL alongside its browsable fields.
+            const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
+            if (dtl) leaf(name, path, var.softdatatype);
+            if (!expandInto(oi.relationId, name, path, depth + 1) && !dtl)
                 leaf(name, path, var.softdatatype);
         } else {
             leaf(name, path, var.softdatatype);
@@ -342,7 +345,9 @@ struct Expander {
             // Array of struct/FB: an additional fixed 1 sits between the array
             // index and the element's inner LIDs (see Browser eNodeType.StructArray).
             epath.push_back(1);
-            if (!expandInto(oi.relationId, ename, epath, depth + 1))
+            const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
+            if (dtl) leaf(ename, epath, var.softdatatype);
+            if (!expandInto(oi.relationId, ename, epath, depth + 1) && !dtl)
                 leaf(ename, epath, var.softdatatype);
         } else {
             leaf(ename, epath, var.softdatatype);

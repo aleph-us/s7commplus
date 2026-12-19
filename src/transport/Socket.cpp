@@ -4,6 +4,7 @@
 #include "s7cp/Errors.h"
 
 #include <cstring>
+#include <cerrno>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -102,6 +103,25 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
 } // namespace
 
 Socket::~Socket() { if (!_stopping) close(); }
+
+
+bool Socket::readable(int timeoutMs) const
+{
+	for (;;)
+	{
+		if (_stopping && *_stopping) throw S7cpException(Error::TcpReceiveFailed, "server stopped");
+#ifdef _WIN32
+		WSAPOLLFD descriptor{static_cast<SOCKET>(_fd), POLLRDNORM, 0};
+		const auto rc = WSAPoll(&descriptor, 1, timeoutMs);
+#else
+		pollfd descriptor{_fd, POLLIN, 0};
+		const auto rc = ::poll(&descriptor, 1, timeoutMs);
+		if (rc < 0 && errno == EINTR) continue;
+#endif
+		if (rc < 0) throw S7cpException(Error::TcpReceiveFailed, "socket wait failed");
+		return rc > 0;
+	}
+}
 
 void Socket::close() noexcept {
     if (_fd != kInvalid) {

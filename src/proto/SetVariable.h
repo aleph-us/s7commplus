@@ -15,7 +15,8 @@ namespace s7cp::proto {
 /// Protocol version 2, Set-family integrity id.
 std::vector<uint8_t> buildSetVariable(uint16_t sequenceNumber, uint32_t sessionId,
                                       uint32_t inObjectId, uint32_t integrityId,
-                                      uint32_t address, const std::vector<uint8_t>& value);
+                                      uint32_t address, const std::vector<uint8_t>& value,
+                                      bool expectReply = true);
 
 struct SetVariableResponse {
     uint16_t sequenceNumber = 0;

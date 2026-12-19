@@ -20,9 +20,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#include <set>
 
 #include "core/ByteBuffer.h"
 #include "proto/GetMultiVariables.h"
+#include "proto/Subscription.h"
 #include "proto/ObjectModel.h"
 #include "proto/Value.h"
 #include "transport/Transport.h"
@@ -228,6 +230,8 @@ std::vector<VarInfo> Client::browse()
 			vi.accessSubArea = subArea;
 			vi.lids = std::move(ev.lids);
 			vi.softdataType = ev.softdatatype;
+			if (ev.softdatatype == proto::softdt::DTL) vi.type = ValueType::DTL;
+			if (ev.softdatatype == proto::softdt::DateAndTime) vi.type = ValueType::DateAndTime;
 			out.push_back(std::move(vi));
 		}
 	};
@@ -329,6 +333,42 @@ std::vector<DatablockInfo> Client::listDatablocks()
 }
 
 
+uint32_t Client::subscribe(const std::vector<std::string>& symbols, uint16_t cycleMs)
+{
+	if (symbols.empty() || !cycleMs || symbols.size() > proto::maxReferences)
+		throw S7cpException(Error::Unsupported, "Expected 1 to 1024 symbols and a nonzero cycle time");
+	if (!_impl->addressBookValid) browse();
+	std::set<std::string> unique;
+	std::vector<VarInfo> tags;
+	for (const auto& symbol: symbols)
+	{
+		const auto* info = _impl->findSymbol(symbol);
+		if (!info || !unique.insert(symbol).second)
+			throw S7cpException(Error::Unsupported, "Unknown or duplicate subscription symbol: " + symbol);
+		tags.push_back(*info);
+	}
+	return _impl->transport.subscribe(std::move(tags), cycleMs);
+}
+
+
+uint32_t Client::subscribeAlarms()
+{
+	return _impl->transport.subscribe({}, 0);
+}
+
+
+bool Client::waitNotification(Notification& result, int timeoutMs)
+{
+	return _impl->transport.waitNotification(result, timeoutMs);
+}
+
+
+void Client::unsubscribe(uint32_t subscription)
+{
+	_impl->transport.unsubscribe(subscription);
+}
+
+
 Value Client::read(const std::string& symbol)
 {
 	return read(std::vector<std::string>{symbol}).front();
@@ -393,11 +433,15 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 			result.message = "read: no value for '" + symbol + "'" + detail;
 			continue;
 		}
-		// String/WString values arrive as a char array with a length header.
-		if (tag::isStringSdt(softTypes[i - 1]) && it->second.flags != 0)
-			result.value = tag::stringFromArray(it->second, softTypes[i - 1] == proto::softdt::WString);
-		else
-			result.value = tag::toPublicValue(it->second);
+		try
+		{
+			result.value = tag::decodeTag(it->second, softTypes[i - 1]);
+		}
+		catch (const S7cpException& exc)
+		{
+			result.error = static_cast<int>(exc.error());
+			result.message = "read '" + symbol + "': " + exc.what();
+		}
 	}
 	return out;
 }
@@ -438,7 +482,24 @@ void Client::write(const std::vector<WriteRequest>& requests)
 		item.address.lid = found->lids;
 
 		core::ByteWriter vw;
-		if (tag::isStringSdt(found->softdataType))
+		if ((value.type == ValueType::DTL || value.type == ValueType::DateAndTime) &&
+			!tag::isCalendar(found->softdataType))
+			throw S7cpException(Error::Unsupported, "write: calendar value for non-calendar symbol '" + symbol + "'");
+		if (tag::isCalendar(found->softdataType))
+		{
+			uint64_t stamp = 0;
+			if (found->softdataType == proto::softdt::DTL)
+			{
+				const auto response = _impl->transport.readValues({{0, found->relationId, found->accessSubArea, found->lids}});
+				const auto it = response.values.find(1);
+				if (it == response.values.end() || !it->second.packed ||
+					it->second.structId != proto::dtlTypeId || it->second.blob.size() != 12)
+					throw S7cpException(Error::PlcError, "write: missing DTL interface for '" + symbol + "'");
+				stamp = it->second.packedInterfaceTimestamp;
+			}
+			tag::encodeCalendar(vw, value, found->softdataType, stamp);
+		}
+		else if (tag::isStringSdt(found->softdataType))
 		{
 			encodeStringWrite(_impl->transport, *found, value.s, vw);
 		}

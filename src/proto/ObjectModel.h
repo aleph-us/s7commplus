@@ -71,6 +71,9 @@ constexpr uint8_t Char = 3;
 constexpr uint8_t WChar = 61;
 constexpr uint8_t String = 19;
 constexpr uint8_t WString = 62;
+constexpr uint8_t DateAndTime = 14;
+constexpr uint8_t DTL = 67;
+constexpr uint8_t Struct = 17;
 // Date/time soft datatypes with a scalar wire representation.
 constexpr uint8_t Date = 9;         ///< UInt: days since 1990-01-01
 constexpr uint8_t TimeOfDay = 10;   ///< UDInt: ms since midnight
@@ -80,6 +83,8 @@ constexpr uint8_t LTime = 64;       ///< Timespan: ns
 constexpr uint8_t LTOD = 65;        ///< ULInt: ns since midnight
 constexpr uint8_t LDT = 66;         ///< Timestamp: ns since 1970-01-01
 } // namespace softdt
+
+constexpr uint32_t dtlTypeId = 0x02000043;
 
 // Datatype flag bits (high nibble of the flags byte).
 namespace dflags {

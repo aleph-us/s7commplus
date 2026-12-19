@@ -24,6 +24,18 @@
 namespace s7cp::tag {
 
 
+bool isCalendar(uint32_t sdt);
+	/// Returns true for DATE_AND_TIME and DTL.
+
+
+Value decodeTag(const proto::DecodedValue& value, uint32_t sdt);
+	/// Decodes a tag using its declared Siemens type.
+
+
+void encodeCalendar(core::ByteWriter& out, const Value& value, uint32_t sdt, uint64_t interfaceTimestamp);
+	/// Writes a calendar value. DTL uses the target's packed interface timestamp.
+
+
 bool isStringSdt(uint32_t sdt);
 	/// Returns whether the type is STRING or WSTRING.
 

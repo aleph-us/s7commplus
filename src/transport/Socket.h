@@ -28,6 +28,8 @@ public:
     bool isConnected() const noexcept { return _fd != kInvalid; }
 
     void setReadTimeout(int ms) { _readTimeoutMs = ms; }
+    bool readable(int timeoutMs) const;
+        /// Waits for incoming transport data or a disconnect.
 
     /// Send exactly `len` bytes. Throws on error.
     void sendAll(const uint8_t* data, size_t len);

@@ -106,6 +106,22 @@ public:
 		/// Resolves and encodes every item before sending the first write. A
 		/// PLC rejection or a transport error can leave some items written.
 
+	uint32_t subscribe(const std::vector<std::string>& symbols, uint16_t cycleMs);
+		/// Requests change notifications for the specified symbols. The PLC
+		/// samples at cycleMs intervals. Returns the session's subscription ID.
+
+	uint32_t subscribeAlarms();
+		/// Requests PLC alarm notifications, including available alarm texts.
+
+	bool waitNotification(Notification& result, int timeoutMs);
+		/// Waits for a delivery on any subscription. Returns false on idle
+		/// timeout. Zero checks queued or immediately available data. Like
+		/// other client operations, serialize calls on the same session.
+
+	void unsubscribe(uint32_t subscription);
+		/// Deletes the subscription and discards its queued deliveries.
+		/// Disconnecting ends all subscriptions.
+
 	uint32_t protectionLevel();
 		/// Queries the effective protection level of this session. A value of
 		/// one means full access. Higher values indicate restricted access.

@@ -20,6 +20,7 @@
 #include "s7cp/Server.h"
 #include "proto/Decode.h"
 #include <list>
+#include <deque>
 #include <map>
 #include <mutex>
 
@@ -54,6 +55,8 @@ struct Model
 	Bytes databases;
 	Bytes types;
 	std::map<Address, Cell> cells;
+	uint64_t nextAlarm = 0;
+	std::deque<Bytes> alarms;
 	std::map<std::string, Cell*> symbols;
 	std::list<Server::Transfer> groups;
 	void exchange(const std::vector<Cell*>& requested, bool write);

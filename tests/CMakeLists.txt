@@ -15,6 +15,7 @@ s7cp_shared(S7CommPlusCodecTests ${SRCS}
 	test_typeinfo.cpp
 	test_crypto.cpp
 	test_values.cpp
+	test_subscription.cpp
 	test_hardening.cpp
 )
 # test_values.cpp reads the TIA test-program sources under data/.

@@ -131,6 +131,10 @@ public:
 		/// Throws S7cpException if a required mode or clock callback is
 		/// missing.
 
+	void publishAlarm(const Alarm& alarm);
+		/// Publishes one alarm to current subscribers. The simulator retains a
+		/// bounded history for slow readers and signals overruns via sequence gaps.
+
 	uint8_t type(const std::string& name) const;
 		/// Returns the Siemens data type identifier of a symbol.
 

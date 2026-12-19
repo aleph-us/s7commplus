@@ -21,6 +21,7 @@
 #include "proto/Explore.h"
 #include "proto/Object.h"
 #include "proto/SetMultiVariables.h"
+#include "proto/Subscription.h"
 #include "proto/Value.h"
 #include "transport/TlsChannel.h"
 #include "s7cp/Errors.h"
@@ -171,7 +172,9 @@ void variables(Model& model, uint16_t limit, const Request& req, ByteReader& r, 
 		{
 			require(decodeU32(r) == n && r.remaining() >= 2);
 			const auto* start = r.cursor();
-			require((start[0] == 0 && start[1] <= dtype::LReal) ||
+			auto header = r;
+			const bool packedDTL = !header.u8() && header.u8() == dtype::Struct && header.u32() == dtlTypeId;
+			require((start[0] == 0 && start[1] <= dtype::LReal) || packedDTL ||
 					(start[0] == dflags::Array && (start[1] == dtype::UInt || start[1] == dtype::USInt)));
 			decoded.push_back(decodeValue(r));
 			changes.emplace_back(start, r.cursor());
@@ -366,6 +369,11 @@ public:
 		bool done = false;
 		while (!done)
 		{
+			if (!_subscriptions.empty())
+			{
+				const int wait = deliver(tls);
+				if (_buffer.empty() && !tls.pending() && !_socket.readable(wait)) continue;
+			}
 			auto pdu = receive(tls);
 			ByteReader r(pdu);
 			Request req(r);
@@ -376,8 +384,9 @@ public:
 				require(req.session == 288 && req.function == func::CreateObject &&
 						r.u32() == ids::ObjectServerSessionContainer);
 				req.reply(w);
-				w.u8(1);
+				w.u8(2);
 				encodeU32(w, _session);
+				encodeU32(w, container());
 				PObject session(_session, ids::ClassServerSession, ids::None);
 				session.addAttribute(
 					ids::ServerSessionVersion, std::make_shared<ValueStruct>(sessionVersion(_model.cpu.info)));
@@ -402,6 +411,28 @@ public:
 				require(req.session == _session);
 				switch (req.function)
 				{
+				case func::CreateObject:
+				{
+					const auto subscription = parseSubscription(r, container());
+					require(req.flags == 0x34 && subscription.id >= 0x7fffc001 &&
+						_subscriptions.size() < maxSubscriptions && !_subscriptions.count(subscription.id));
+					auto& stream = _subscriptions[subscription.id];
+					stream.cycle = std::chrono::milliseconds(subscription.cycleMs);
+					{
+						std::lock_guard lock(_model.mutex);
+						stream.cursor = _model.nextAlarm;
+						for (const auto& address: subscription.addresses)
+						{
+							auto it = _model.cells.find(address);
+							stream.cells.push_back(it != _model.cells.end() && it->second.type ? &it->second : nullptr);
+						}
+					}
+					stream.last.resize(stream.cells.size());
+					req.reply(w);
+					w.u8(1);
+					encodeU32(w, subscription.id);
+					break;
+				}
 				case func::Explore: {
 					const auto area = r.u32();
 					// Accept only the specific filters and attributes supported here.
@@ -434,14 +465,37 @@ public:
 					readCpu(_model.cpu, _session, req, r, w);
 					break;
 				case func::SetVariable:
+					if (req.flags == 0x74)
+					{
+						const auto it = _subscriptions.find(r.u32());
+						require(it != _subscriptions.end() && decodeU32(r) == 1 && decodeU32(r) == creditLimitId);
+						const auto value = decodeValue(r);
+						require(!value.flags && value.datatype == dtype::Int && value.i >= 0 && value.i < 255);
+						qualifier(r);
+						require(r.u8() == 0);
+						integrity(r, req);
+						it->second.limit = static_cast<uint8_t>(value.i);
+						continue;
+					}
 					controlCpu(_model.cpu, req, r, w);
 					break;
 				case func::DeleteObject:
-					require(r.u32() == _session);
+				{
+					const auto id = r.u32();
+					require(id == _session || _subscriptions.count(id));
+					require(r.u8() == 0);
+					qualifier(r);
+					const auto responseId = integrity(r, req);
 					req.reply(w);
-					w.u32(_session);
-					done = true;
+					w.u32(id);
+					if (id == _session) done = true;
+					else
+					{
+						_subscriptions.erase(id);
+						encodeU32(w, responseId);
+					}
 					break;
+				}
 				default:
 					throw S7cpException(Error::Unsupported, "unsupported simulator function");
 				}
@@ -453,6 +507,104 @@ public:
 	}
 
 private:
+	using Clock = std::chrono::steady_clock;
+
+	struct Stream
+	{
+		std::chrono::milliseconds cycle{};
+		Clock::time_point next{};
+		std::vector<Cell*> cells;
+		std::vector<Bytes> last;
+		uint32_t sequence = 0;
+		uint8_t tick = 0;
+		uint8_t limit = initialCredit;
+		uint64_t cursor = 0;
+	};
+
+	uint32_t container() const
+	{
+		return _session ^ 0x10000000;
+	}
+
+	void changes(Stream& stream, ByteWriter& data)
+	{
+		std::lock_guard lock(_model.mutex);
+		_model.exchange(stream.cells, false);
+		for (size_t i = 0; i < stream.cells.size(); ++i)
+		{
+			const auto* cell = stream.cells[i];
+			if (!cell)
+			{
+				if (stream.sequence) continue;
+				data.u8(0x13);
+				data.u32(static_cast<uint32_t>(i + 1));
+				continue;
+			}
+			if (stream.last[i] == cell->bytes) continue;
+			stream.last[i] = cell->bytes;
+			data.u8(0x9b);
+			encodeU32(data, static_cast<uint32_t>(i + 1));
+			data.bytes(cell->bytes);
+		}
+		if (data.size()) data.u8(0);
+	}
+
+	void alarm(Stream& stream, uint32_t id, ByteWriter& data)
+	{
+		std::lock_guard lock(_model.mutex);
+		if (stream.cursor == _model.nextAlarm) return;
+		const auto oldest = _model.nextAlarm - _model.alarms.size();
+		if (stream.cursor < oldest)
+		{
+			stream.sequence += static_cast<uint32_t>(oldest - stream.cursor);
+			stream.cursor = oldest;
+		}
+		data.u8(0); // end of variable list
+		data.u32(id);
+		data.u16(0);
+		data.u8(0x81);
+		data.bytes(_model.alarms.at(stream.cursor++ - oldest));
+		stream.next = Clock::now(); // deliver queued alarms before waiting
+	}
+
+	int deliver(transport::TlsChannel& tls)
+	{
+		using namespace std::chrono;
+		const auto now = Clock::now();
+		auto wake = now + milliseconds(100);
+		for (auto& [id, stream]: _subscriptions)
+		{
+			if (stream.tick == stream.limit) continue;
+			if (stream.next <= now)
+			{
+				ByteWriter data;
+				stream.next = now + (stream.cells.empty() ? milliseconds(10) : stream.cycle);
+				if (stream.cells.empty()) alarm(stream, id, data);
+				else changes(stream, data);
+				if (data.size())
+				{
+					ByteWriter w;
+					w.u8(opcode::Notification);
+					w.u32(id);
+					w.u32(0);
+					w.u16(0);
+					stream.tick = static_cast<uint8_t>((stream.tick + 1) % 255);
+					w.u8(stream.tick);
+					encodeU32(w, ++stream.sequence);
+					w.u64(duration_cast<microseconds>(system_clock::now().time_since_epoch()).count());
+					w.u8(1);
+					w.bytes(data.data());
+					w.u32(0);
+					for (const auto& chunk: frame::serializeChunks(frame::Version::V2, w.data(), 960))
+						tls.send(chunk);
+				}
+			}
+			wake = (std::min)(wake, stream.next);
+		}
+		return (std::max)(0, static_cast<int>(ceil<milliseconds>(wake - Clock::now()).count()));
+	}
+
+
 	Bytes receive(transport::TlsChannel& tls)
 	{
 		Bytes pdu;
@@ -484,6 +636,7 @@ private:
 	transport::Socket _socket;
 	transport::Cotp _cotp;
 	frame::Reassembler _frames;
+	std::map<uint32_t, Stream> _subscriptions;
 	Bytes _buffer;
 };
 
@@ -550,6 +703,19 @@ void Server::serve(uintptr_t socket, const std::atomic<bool>& stopping)
 {
 	ERR_clear_error();
 	Session(_impl->model, ++_impl->id, _impl->limit, socket, stopping).run(_impl->ctx.get());
+}
+
+
+void Server::publishAlarm(const Alarm& alarm)
+{
+	ByteWriter w;
+	writeAlarm(w, alarm);
+	if (w.size() > 65536) throw S7cpException(Error::Unsupported, "Alarm is too large");
+	auto& model = _impl->model;
+	std::lock_guard lock(model.mutex);
+	model.alarms.emplace_back(std::move(w.data()));
+	++model.nextAlarm;
+	if (model.alarms.size() > 256) model.alarms.pop_front();
 }
 
 

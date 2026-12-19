@@ -3,6 +3,8 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,7 +15,9 @@
 #include "proto/GetVarSubstreamed.h"
 #include "proto/SetMultiVariables.h"
 #include "proto/SetVariable.h"
+#include "proto/Subscription.h"
 #include "proto/TypeInfo.h"
+#include "s7cp/Types.h"
 #include "transport/Cotp.h"
 #include "transport/Socket.h"
 #include "transport/TlsChannel.h"
@@ -66,6 +70,10 @@ public:
     /// Receive one complete S7comm+ PDU. The returned buffer begins with the
     /// protocol-version byte (as produced by the reassembler). Encrypted.
     std::vector<uint8_t> recvPdu();
+
+    uint32_t subscribe(std::vector<VarInfo> tags, uint16_t cycleMs);
+    void unsubscribe(uint32_t id);
+    bool waitNotification(Notification& result, int timeoutMs);
 
     /// TLS exporter secret used by the legitimation step.
     std::array<uint8_t, 32> exporterSecret() const { return _tls->exporterSecret(); }
@@ -146,7 +154,24 @@ private:
     proto::GetVarSubstreamedResponse readAttribute(uint32_t object, uint32_t address);
     proto::SetVariableResponse setAttribute(uint32_t object, uint32_t address, const std::vector<uint8_t>& value);
 
+    std::vector<uint8_t> receive(int timeoutMs);
+        /// Receives a single response or notification. A negative timeout
+        /// uses the normal socket timeout for a pending request.
+
+    struct Subscription
+    {
+        std::vector<VarInfo> tags;
+        uint32_t sequence = 0;
+        bool received = false;
+        uint8_t limit = proto::initialCredit;
+    };
+
     std::string _deviceVersion;
+    uint32_t _container = 0;
+    uint32_t _nextRelation = 0x7fffc001;
+    std::map<uint32_t, Subscription> _subscriptions;
+    std::deque<std::vector<uint8_t>> _pending;
+    size_t _queuedBytes = 0;
     Socket _sock;
     std::unique_ptr<Cotp> _cotp;
     std::unique_ptr<TlsChannel> _tls;

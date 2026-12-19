@@ -67,16 +67,17 @@ private:
 /// UDInt array: flags(Array), datatype tag, VLQ count, then count VLQ values.
 class ValueUDIntArray : public Value {
 public:
-    explicit ValueUDIntArray(std::vector<uint32_t> values)
-        : _values(std::move(values)) {}
+    explicit ValueUDIntArray(std::vector<uint32_t> values, uint8_t flags = dflags::Array)
+        : _values(std::move(values)), _flags(flags) {}
     void serialize(core::ByteWriter& w) const override {
-        w.u8(dflags::Array);
+        w.u8(_flags);
         w.u8(dtype::UDInt);
         core::vlq::encodeU32(w, static_cast<uint32_t>(_values.size()));
         for (uint32_t v : _values) core::vlq::encodeU32(w, v);
     }
 private:
     std::vector<uint32_t> _values;
+    uint8_t _flags;
 };
 
 /// Struct: flags, datatype tag, fixed 32-bit struct id, then (VLQ key + value)
