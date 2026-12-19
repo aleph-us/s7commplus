@@ -35,6 +35,37 @@ the new AES-CBC method (firmware V3.1 and newer) are selected automatically
 from the firmware the PLC reports. A user name selects the login with user
 management (firmware V3.1 and newer).
 
+## CPU information, mode and clock
+
+The Plus client uses the same pinned TLS session for CPU requests and
+symbolic access. On the POCO side, call `S7PlusClient::cpuInfo()` for
+the order number, firmware and station name. `plcStatus()` reads the
+current operating mode from CPU diagnostics. An intermediate mode maps
+to `PLCStatus::Unknown`. A failed request raises a client exception.
+`ping()` reports the effective session protection level.
+
+`plcStop()` and `plcStart()` each submit one request. Check `plcStatus()`
+to confirm the transition. Acknowledgment alone does not establish the
+current mode. The CPU enforces access rights and selector restrictions.
+Do not retry a control request after a timeout without checking state.
+
+`getPLCDateTime()` and `setPLCDateTime()` use UTC. The POCO interface
+uses `Poco::DateTime` with microsecond precision. The underlying
+`s7cp::Client` uses nanoseconds since the Unix epoch. The POCO method
+`setPLCSystemDateTime()` copies the computer's current UTC time to the PLC.
+
+Watch uses the separate read-only `s7cp::CpuMonitor` interface. Set
+`s7.protocol` to `s7plus` and enter the independently verified SHA-256
+certificate fingerprint in `s7.certificateSha256`. Watch identifies the
+station and collects operating mode and protection. Classic S7 remains the
+default and retains its existing SZL modules.
+
+The [opt-in PLCSIM exercise](../testsuite/plcsim/README.md) covers
+operating mode and clock changes. These operations were verified on an
+S7-1500 instance in PLCSIM Advanced V7. CPU diagnostics can vary with
+firmware. This interface does not implement arbitrary classic SZL queries
+or block transfer.
+
 ## Layout
 
 ```

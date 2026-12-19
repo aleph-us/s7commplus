@@ -22,6 +22,66 @@ bool traceOn() {
 }
 } // namespace
 
+namespace {
+CpuInfo identity(transport::Transport& session) {
+    CpuInfo info;
+    const auto& version = session.deviceVersion();
+    const auto start = version.find(';');
+    if (start != std::string::npos && version.size() <= 256) {
+        const auto end = version.find(';', start + 1);
+        if (end != std::string::npos && version.find(';', end + 1) == std::string::npos) {
+            info.orderNumber = version.substr(start + 1, end - start - 1);
+            info.firmware = version.substr(end + 1);
+        }
+    }
+    try {
+        auto name = session.deviceAttribute(proto::ids::ObjectVariableTypeName);
+        if (name.flags || name.datatype != proto::dtype::WString)
+            throw S7cpException(Error::ProtocolError, "invalid CPU station name");
+        info.station = std::move(name.str);
+    } catch (const S7cpException& exc) {
+        // A restricted station name does not invalidate the TLS session identity.
+        if (exc.error() != Error::PlcError) throw;
+    }
+    return info;
+}
+
+OperatingMode currentMode(transport::Transport& session) {
+    auto diagnostics = session.cpuAttribute(proto::ids::CpuDiagnostics);
+    if (!diagnostics.flags && diagnostics.datatype == proto::dtype::Struct) {
+        for (const auto& [id, value] : diagnostics.members) {
+            if (id == proto::ids::DiagnosticOperatingState && !value.flags &&
+                value.datatype == proto::dtype::DInt)
+                return static_cast<OperatingMode>(value.i);
+        }
+    }
+    throw S7cpException(Error::ProtocolError, "CPU diagnostics missing operating state");
+}
+
+uint32_t protection(transport::Transport& session) {
+    auto v = session.readSubstreamed(proto::ids::EffectiveProtectionLevel).value;
+    if (v.flags || (v.datatype != proto::dtype::UDInt && v.datatype != proto::dtype::DInt) || v.i < 1)
+        throw S7cpException(Error::ProtocolError, "invalid effective protection level");
+    return static_cast<uint32_t>(v.i);
+}
+} // namespace
+
+struct CpuMonitor::Impl {
+    transport::Transport transport;
+};
+
+CpuMonitor::CpuMonitor() : _impl(std::make_unique<Impl>()) {}
+CpuMonitor::~CpuMonitor() = default;
+
+void CpuMonitor::connect(const std::string& host, uint16_t port, int timeoutMs, const std::string& pin) {
+    _impl->transport.connect(host, port, timeoutMs, "", "", pin);
+}
+
+void CpuMonitor::disconnect() noexcept { _impl->transport.close(); }
+CpuInfo CpuMonitor::cpuInfo() const { return identity(_impl->transport); }
+OperatingMode CpuMonitor::plcStatus() { return currentMode(_impl->transport); }
+uint32_t CpuMonitor::protectionLevel() { return protection(_impl->transport); }
+
 struct Client::Impl {
     transport::Transport transport;
     // Cached address book: symbol resolution must not re-browse on every
@@ -115,10 +175,21 @@ std::vector<VarInfo> Client::browse() {
     return out;
 }
 
-uint32_t Client::protectionLevel() {
-    proto::GetVarSubstreamedResponse resp =
-        _impl->transport.readSubstreamed(proto::ids::EffectiveProtectionLevel);
-    return static_cast<uint32_t>(resp.value.i);
+uint32_t Client::protectionLevel() { return protection(_impl->transport); }
+CpuInfo Client::cpuInfo() const { return identity(_impl->transport); }
+OperatingMode Client::plcStatus() { return currentMode(_impl->transport); }
+void Client::plcStart() { _impl->transport.requestMode(3); }
+void Client::plcStop() { _impl->transport.requestMode(1); }
+
+std::chrono::nanoseconds Client::getPLCDateTime() {
+    auto value = _impl->transport.deviceAttribute(proto::ids::CpuSystemTime);
+    if (value.flags || value.datatype != proto::dtype::Timestamp || value.i < 0)
+        throw S7cpException(Error::ProtocolError, "invalid CPU system timestamp");
+    return std::chrono::nanoseconds(value.i);
+}
+
+void Client::setPLCDateTime(std::chrono::nanoseconds utc) {
+    _impl->transport.setTime(utc.count());
 }
 
 std::vector<DatablockInfo> Client::listDatablocks() {

@@ -51,6 +51,11 @@ public:
                  const std::string& certificateSha256 = "");
 
     void close() noexcept;
+    const std::string& deviceVersion() const;
+    proto::DecodedValue cpuAttribute(uint32_t address);
+    proto::DecodedValue deviceAttribute(uint32_t address);
+    void setTime(int64_t nanos);
+    void requestMode(int32_t mode);
     bool isConnected() const noexcept { return _sock.isConnected(); }
 
     /// Send a complete S7comm+ PDU payload (starting at the opcode; the frame
@@ -137,6 +142,10 @@ private:
                         uint16_t responseSeq, uint32_t responseIntegrityId,
                         bool checkIntegrity);
 
+    proto::GetVarSubstreamedResponse readAttribute(uint32_t object, uint32_t address);
+    proto::SetVariableResponse setAttribute(uint32_t object, uint32_t address, const std::vector<uint8_t>& value);
+
+    std::string _deviceVersion;
     Socket _sock;
     std::unique_ptr<Cotp> _cotp;
     std::unique_ptr<TlsChannel> _tls;

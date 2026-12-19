@@ -110,6 +110,15 @@ constexpr uint32_t FilterOperation = 1247;
 constexpr uint32_t AddressCount = 1249;
 constexpr uint32_t Address = 1250;
 constexpr uint32_t FilterValue = 1251;
+constexpr uint32_t CpuDevice = 50;
+constexpr uint32_t CpuSystemTime = 2415;
+constexpr uint32_t CpuSetTime = 2421;
+constexpr uint32_t CpuExecUnit = 52;
+constexpr uint32_t OperatingStateRequest = 2167;
+// The request enum (STOP=1, RUN=3) differs from the diagnostic
+// status (STOP=4, RUN=8). Attribute 2168 can stay at 3 in STOP.
+constexpr uint32_t CpuDiagnostics = 2237;
+constexpr uint32_t DiagnosticOperatingState = 3486;
 constexpr uint32_t EffectiveProtectionLevel = 1842;
 constexpr uint32_t Legitimate = 1846;               ///< write the new-method credential blob
 constexpr uint32_t LID_SessionVersionSystemPAOMString = 319; ///< firmware/device string

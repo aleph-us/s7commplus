@@ -11,6 +11,8 @@
 #include "transport/TlsChannel.h"
 #include "s7cp/Errors.h"
 #include <atomic>
+#include <chrono>
+#include <limits>
 #include <algorithm>
 #include <set>
 #include <openssl/err.h>
@@ -174,6 +176,74 @@ void variables(Model& model, uint16_t limit, const Request& req, ByteReader& r, 
     encodeU32(w, id);
 }
 
+class Text final : public proto::Value {
+public:
+    explicit Text(std::string text) : _text(std::move(text)) {}
+    void serialize(ByteWriter& w) const override {
+        w.u8(0);
+        w.u8(dtype::WString);
+        encodeU32(w, static_cast<uint32_t>(_text.size()));
+        w.bytes(reinterpret_cast<const uint8_t*>(_text.data()), _text.size());
+    }
+private:
+    std::string _text;
+};
+
+ValueStruct sessionVersion(const CpuInfo& info) {
+    ValueStruct version(ids::ServerSessionVersion);
+    version.addElement(ids::LID_SessionVersionSystemPAOMString,
+        std::make_shared<Text>("1;" + info.orderNumber + ";" + info.firmware));
+    return version;
+}
+
+void readCpu(const Server::Cpu& cpu, uint32_t session, const Request& req, ByteReader& r, ByteWriter& w) {
+    const auto object = r.u32();
+    require(r.u8() == dflags::AddressArray && r.u8() == dtype::UDInt && r.u8() == 1);
+    const auto address = decodeU32(r);
+    qualifier(r);
+    require(r.u16() == 1);
+    const auto id = integrity(r, req);
+    req.reply(w);
+    w.u8(0);
+    if (object == session && address == ids::EffectiveProtectionLevel)
+        ValueUDInt(cpu.protection).serialize(w);
+    else if (object == ids::CpuExecUnit && address == ids::CpuDiagnostics) {
+        ValueStruct diagnostics(ids::CpuDiagnostics);
+        const auto mode = cpu.running() ? OperatingMode::Run : OperatingMode::Stop;
+        diagnostics.addElement(ids::DiagnosticOperatingState, std::make_shared<ValueDInt>(static_cast<int32_t>(mode)));
+        diagnostics.serialize(w);
+    } else if (object == ids::CpuDevice && address == ids::ObjectVariableTypeName)
+        Text(cpu.info.station).serialize(w);
+    else if (object == ids::CpuDevice && address == ids::CpuSystemTime) {
+        w.u8(0);
+        w.u8(dtype::Timestamp);
+        w.u64(static_cast<uint64_t>(cpu.time()));
+    } else require(false);
+    encodeU32(w, id);
+}
+
+void controlCpu(const Server::Cpu& cpu, const Request& req, ByteReader& r, ByteWriter& w) {
+    const auto object = r.u32();
+    require(decodeU32(r) == 1);
+    const auto address = decodeU32(r);
+    const auto value = decodeValue(r);
+    qualifier(r);
+    require(r.u8() == 0 && value.flags == 0);
+    const auto id = integrity(r, req);
+    // Validate the entire request before changing the shared CPU.
+    bool accepted = false;
+    if (cpu.protection == 1) {
+        if (object == ids::CpuExecUnit && address == ids::OperatingStateRequest &&
+            value.datatype == dtype::DInt && (value.i == 1 || value.i == 3))
+            accepted = cpu.setRunning(value.i == 3);
+        else if (object == ids::CpuDevice && address == ids::CpuSetTime &&
+                 value.datatype == dtype::Timestamp && value.i >= 0)
+            accepted = cpu.setTime(value.i);
+    }
+    req.reply(w, accepted ? 0 : 0x4000000000000001ULL);
+    encodeU32(w, id);
+}
+
 class Session {
 public:
     Session(Model& model, uint32_t session, uint16_t limit, uintptr_t socket, const std::atomic<bool>& stopping):
@@ -209,13 +279,13 @@ public:
                 w.u8(1);
                 encodeU32(w, _session);
                 PObject session(_session, ids::ClassServerSession, ids::None);
-                session.addAttribute(ids::ServerSessionVersion, std::make_shared<ValueStruct>(ids::ServerSessionVersion));
+                session.addAttribute(ids::ServerSessionVersion, std::make_shared<ValueStruct>(sessionVersion(_model.cpu.info)));
                 session.serialize(w);
                 state = setup;
             } else if (state == setup) {
                 require(req.session == _session && req.function == func::SetMultiVariables);
                 ByteWriter version;
-                ValueStruct(ids::ServerSessionVersion).serialize(version);
+                sessionVersion(_model.cpu.info).serialize(version);
                 auto expected = buildSessionSetup(req.seq, _session, version.data());
                 require(pdu.size() == expected.size()+1 && std::equal(expected.begin(), expected.end(), pdu.begin()+1));
                 req.reply(w);
@@ -248,14 +318,10 @@ public:
                         variables(_model, _limit, req, r, w);
                         break;
                     case func::GetVarSubStreamed:
-                        require(r.u32() == _session && r.u8() == dflags::AddressArray &&
-                            r.u8() == dtype::UDInt && r.u8() == 1 && decodeU32(r) == ids::EffectiveProtectionLevel);
-                        qualifier(r);
-                        require(r.u16() == 1);
-                        req.reply(w);
-                        w.u8(0);
-                        ValueUDInt(1).serialize(w);
-                        encodeU32(w, integrity(r, req));
+                        readCpu(_model.cpu, _session, req, r, w);
+                        break;
+                    case func::SetVariable:
+                        controlCpu(_model.cpu, req, r, w);
                         break;
                     case func::DeleteObject:
                         require(r.u32() == _session);
@@ -305,7 +371,25 @@ private:
 
 struct Server::Impl {
     Impl(const std::vector<Field>& dbs, uint16_t limit):
-        model(dbs, limit), limit(limit), pin(configure(ctx.get())) {}
+        model(dbs, limit), limit(limit), pin(configure(ctx.get())) {
+        // Symbolic-only simulators have no classic CPU to share.
+        model.cpu.info = {"S7Server", "", "S7Server"};
+        model.cpu.running = [this] { return running.load(); };
+        model.cpu.setRunning = [this](bool run) { running = run; return true; };
+        model.cpu.time = [this] {
+            const auto ns = now();
+            const auto shift = offset.load();
+            const auto maxTime = (std::numeric_limits<int64_t>::max)();
+            return shift > maxTime - ns ? maxTime : ns + shift;
+        };
+        model.cpu.setTime = [this](int64_t ns) { offset = ns - now(); return true; };
+    }
+    static int64_t now() {
+        using namespace std::chrono;
+        return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+    }
+    std::atomic<bool> running{true};
+    std::atomic<int64_t> offset{0};
     server::Model model;
     uint16_t limit;
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx{SSL_CTX_new(TLS_server_method()), SSL_CTX_free};
@@ -320,6 +404,12 @@ std::string Server::certificateSha256() const { return _impl->pin; }
 void Server::serve(uintptr_t socket, const std::atomic<bool>& stopping) {
     ERR_clear_error();
     Session(_impl->model, ++_impl->id, _impl->limit, socket, stopping).run(_impl->ctx.get());
+}
+
+void Server::bindCpu(Cpu cpu) {
+    if (!cpu.running || !cpu.setRunning || !cpu.time || !cpu.setTime)
+        throw S7cpException(Error::Unsupported, "incomplete simulator CPU");
+    _impl->model.cpu = std::move(cpu);
 }
 
 void Server::bind(const std::vector<std::string>& names, Transfer transfer) {

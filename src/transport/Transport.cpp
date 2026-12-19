@@ -195,6 +195,24 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
         throw S7cpException(Error::SessionError, "SetMultiVariables(session setup) reported an error");
     TRACE("session setup complete (integrityId=%u)", smv.integrityId);
 
+    // Prefer the structured route: the PAOM string
+    // is WString member 319 of the ServerSessionVersion struct. Fall
+    // back to the printable-run heuristic on any decode surprise.
+    _deviceVersion.clear();
+    try {
+        core::ByteReader vr(sessionVersion);
+        proto::DecodedValue sv = proto::decodeValue(vr);
+        for (const auto& [id, member] : sv.members) {
+            if (id == proto::ids::LID_SessionVersionSystemPAOMString &&
+                member.datatype == proto::dtype::WString) {
+                _deviceVersion = member.str;
+                break;
+            }
+        }
+    } catch (const S7cpException&) {
+    }
+    if (_deviceVersion.empty()) _deviceVersion = extractVersionString(sessionVersion);
+
     // Step 7: password legitimation, only when the session's access is
     // restricted (EffectiveProtectionLevel > full access) and a password was
     // supplied. The method (legacy
@@ -206,23 +224,7 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
             readSubstreamed(proto::ids::EffectiveProtectionLevel).value.i);
         TRACE("effective protection level = %u", level);
         if (level > kFullAccess) {
-            // Prefer the structured route: the PAOM string
-            // is WString member 319 of the ServerSessionVersion struct. Fall
-            // back to the printable-run heuristic on any decode surprise.
-            std::string versionStr;
-            try {
-                core::ByteReader vr(sessionVersion);
-                proto::DecodedValue sv = proto::decodeValue(vr);
-                for (const auto& [id, member] : sv.members) {
-                    if (id == proto::ids::LID_SessionVersionSystemPAOMString &&
-                        member.datatype == proto::dtype::WString) {
-                        versionStr = member.str;
-                        break;
-                    }
-                }
-            } catch (const S7cpException&) {
-            }
-            if (versionStr.empty()) versionStr = extractVersionString(sessionVersion);
+            const auto& versionStr = _deviceVersion;
             bool parsed = false;
             bool useNew = selectNewLegitimation(versionStr, parsed);
             if (!username.empty()) useNew = true; // user login is new-method only
@@ -307,6 +309,7 @@ void Transport::close() noexcept {
     // Reset all per-session state so the next connect() starts clean.
     _reasm = core::frame::Reassembler{};
     _rxBuf.clear();
+    _deviceVersion.clear();
     _sequenceNumber = 0;
     _sessionId = 0;
     _integrityId = 0;
@@ -403,12 +406,52 @@ void Transport::writeValues(const std::vector<proto::WriteItem>& items) {
     }
 }
 
+const std::string& Transport::deviceVersion() const {
+    if (!_sessionId) throw S7cpException(Error::NotConnected, "session not open");
+    return _deviceVersion;
+}
+
+proto::DecodedValue Transport::cpuAttribute(uint32_t address) {
+    return readAttribute(proto::ids::CpuExecUnit, address).value;
+}
+
+proto::DecodedValue Transport::deviceAttribute(uint32_t address) {
+    return readAttribute(proto::ids::CpuDevice, address).value;
+}
+
+void Transport::setTime(int64_t nanos) {
+    if (nanos < 0) throw S7cpException(Error::Unsupported, "CPU time before 1970");
+    ByteWriter value;
+    value.u8(0);
+    value.u8(proto::dtype::Timestamp);
+    value.u64(static_cast<uint64_t>(nanos));
+    auto reply = setAttribute(proto::ids::CpuDevice, proto::ids::CpuSetTime, value.data());
+    if (reply.returnValue != 0)
+        throw S7cpException(Error::PlcError, "PLC rejected the clock request (status " +
+            std::to_string(reply.returnValue) + ")");
+}
+
+void Transport::requestMode(int32_t mode) {
+    if (mode != 1 && mode != 3)
+        throw S7cpException(Error::Unsupported, "only STOP and RUN can be requested");
+    ByteWriter value;
+    proto::ValueDInt(mode).serialize(value);
+    auto reply = setAttribute(proto::ids::CpuExecUnit, proto::ids::OperatingStateRequest, value.data());
+    if (reply.returnValue != 0)
+        throw S7cpException(Error::PlcError, "PLC rejected the operating mode request (status " +
+            std::to_string(reply.returnValue) + ")");
+}
+
 proto::GetVarSubstreamedResponse Transport::readSubstreamed(uint32_t address) {
+    return readAttribute(_sessionId, address);
+}
+
+proto::GetVarSubstreamedResponse Transport::readAttribute(uint32_t object, uint32_t address) {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     uint32_t integrityId = ++_integrityId; // Get-family
     uint16_t seq = nextSequenceNumber();
     const uint8_t v2 = static_cast<uint8_t>(frame::Version::V2);
-    sendPdu(v2, proto::buildGetVarSubstreamed(seq, _sessionId, _sessionId, integrityId, address));
+    sendPdu(v2, proto::buildGetVarSubstreamed(seq, _sessionId, object, integrityId, address));
     TRACE("GetVarSubStreamed(addr=%u) sent (seq=%u integrityId=%u)", address, seq, integrityId);
     std::vector<uint8_t> pdu = recvPdu();
     proto::GetVarSubstreamedResponse resp = proto::parseGetVarSubstreamedResponse(pdu);
@@ -421,11 +464,16 @@ proto::GetVarSubstreamedResponse Transport::readSubstreamed(uint32_t address) {
 
 proto::SetVariableResponse Transport::setVariable(uint32_t address,
                                                   const std::vector<uint8_t>& value) {
+    return setAttribute(_sessionId, address, value);
+}
+
+proto::SetVariableResponse Transport::setAttribute(uint32_t object, uint32_t address,
+                                                      const std::vector<uint8_t>& value) {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     uint32_t integrityId = ++_integrityIdSet; // Set-family
     uint16_t seq = nextSequenceNumber();
     const uint8_t v2 = static_cast<uint8_t>(frame::Version::V2);
-    sendPdu(v2, proto::buildSetVariable(seq, _sessionId, _sessionId, integrityId, address, value));
+    sendPdu(v2, proto::buildSetVariable(seq, _sessionId, object, integrityId, address, value));
     TRACE("SetVariable(addr=%u) sent (seq=%u integrityId=%u)", address, seq, integrityId);
     std::vector<uint8_t> pdu = recvPdu();
     proto::SetVariableResponse resp = proto::parseSetVariableResponse(pdu);

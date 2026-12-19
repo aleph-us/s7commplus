@@ -3,6 +3,7 @@
 
 #include "s7cp/Export.h"
 #include "s7cp/Types.h"
+#include "s7cp/CpuMonitor.h"
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -35,6 +36,18 @@ public:
     struct Item { size_t index; Value value; };
     using Transfer = std::function<void(bool write, Item* items, size_t count)>;
     void bind(const std::vector<std::string>& names, Transfer transfer);
+
+    /// Optional external CPU, installed before serving. The callbacks must
+    /// be safe for concurrent sessions. Time is UTC nanoseconds since 1970.
+    struct Cpu {
+        CpuInfo info;
+        uint32_t protection = 1;
+        std::function<bool()> running;
+        std::function<bool(bool)> setRunning;
+        std::function<int64_t()> time;
+        std::function<bool(int64_t)> setTime;
+    };
+    void bindCpu(Cpu cpu);
 
     uint8_t type(const std::string& name) const;
     Value get(const std::string& name) const;

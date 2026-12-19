@@ -26,6 +26,7 @@ struct Cell {
 
 struct Model {
     explicit Model(const std::vector<Field>& dbs, uint16_t limit);
+    Server::Cpu cpu;
     Bytes databases;
     Bytes types;
     std::map<Address, Cell> cells;

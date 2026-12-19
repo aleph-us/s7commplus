@@ -2,11 +2,13 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "s7cp/CpuMonitor.h"
 #include "s7cp/Errors.h"
 #include "s7cp/Export.h"
 #include "s7cp/Types.h"
@@ -79,6 +81,17 @@ public:
     /// still responding. Throws if the session is gone. Returns the protection
     /// level (same query as protectionLevel()).
     uint32_t ping() { return protectionLevel(); }
+
+    /// Session identity and current CPU station name. Empty fields are unavailable.
+    CpuInfo cpuInfo() const;
+    OperatingMode plcStatus();
+    /// Request a mode change once. Check plcStatus() for completion.
+    void plcStart();
+    void plcStop();
+
+    /// UTC system clock in nanoseconds since the Unix epoch.
+    std::chrono::nanoseconds getPLCDateTime();
+    void setPLCDateTime(std::chrono::nanoseconds utc);
 
     // --- diagnostics (available after connect) --------------------------
     /// TLS exporter secret ("EXPERIMENTAL_OMS", 32 bytes). Exposed for testing
