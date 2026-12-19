@@ -101,7 +101,7 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
 
 } // namespace
 
-Socket::~Socket() { close(); }
+Socket::~Socket() { if (!_stopping) close(); }
 
 void Socket::close() noexcept {
     if (_fd != kInvalid) {
@@ -188,6 +188,20 @@ void Socket::recvAll(uint8_t* buf, size_t len) {
     size_t got = 0;
     while (got < len) {
 #ifdef _WIN32
+        // Winsock shutdown(SD_BOTH) need not cancel a recv already blocked
+        // on another thread. Wait in short intervals on borrowed sockets.
+        if (_stopping) {
+            WSAPOLLFD descriptor{static_cast<SOCKET>(_fd), POLLRDNORM, 0};
+            int left = _readTimeoutMs;
+            for (;;) {
+                if (*_stopping || left <= 0)
+                    throw S7cpException(Error::TcpReceiveFailed, "server stopped or idle session");
+                const int rc = WSAPoll(&descriptor, 1, 100);
+                if (rc < 0) throw S7cpException(Error::TcpReceiveFailed, "WSAPoll failed");
+                if (rc > 0) break;
+                left -= 100;
+            }
+        }
         int n = ::recv(static_cast<SOCKET>(_fd), reinterpret_cast<char*>(buf + got),
                        static_cast<int>(len - got), 0);
 #else

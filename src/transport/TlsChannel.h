@@ -19,13 +19,14 @@ namespace s7cp::transport {
 // predictable (see the note in S7Client.SslActivate).
 class TlsChannel {
 public:
-    explicit TlsChannel(Cotp& cotp);
+    explicit TlsChannel(Cotp& cotp, SSL_CTX* server = nullptr);
     ~TlsChannel();
 
     TlsChannel(const TlsChannel&) = delete;
     TlsChannel& operator=(const TlsChannel&) = delete;
 
     /// Drive the TLS 1.3 handshake to completion over the COTP channel.
+    void accept();
     void handshake(const std::string& certificateSha256);
     static void verifyFingerprint(const std::string& expected, const std::string& actual);
 
@@ -42,6 +43,7 @@ public:
     std::array<uint8_t, 32> exporterSecret() const;
 
 private:
+    void negotiate();
     void pumpOutgoing();          // drain the write-BIO to the COTP channel
     void feedOneTpdu();           // read one COTP TPDU into the read-BIO
 

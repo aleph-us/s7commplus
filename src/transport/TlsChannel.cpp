@@ -20,28 +20,33 @@ std::string sslErr(const char* ctx) {
 }
 } // namespace
 
-TlsChannel::TlsChannel(Cotp& cotp) : _cotp(cotp) {
+TlsChannel::TlsChannel(Cotp& cotp, SSL_CTX* server) : _cotp(cotp) {
     // The destructor does not run if the constructor throws, so every failure
     // path below must release what was already created.
     bool biosAttached = false;
     try {
-        _ctx = SSL_CTX_new(TLS_client_method());
-        if (!_ctx) throw S7cpException(Error::TlsError, sslErr("SSL_CTX_new"));
+        if (server) {
+            if (!SSL_CTX_up_ref(server)) throw S7cpException(Error::TlsError, sslErr("SSL_CTX_up_ref"));
+            _ctx = server;
+        } else {
+            _ctx = SSL_CTX_new(TLS_client_method());
+            if (!_ctx) throw S7cpException(Error::TlsError, sslErr("SSL_CTX_new"));
 
-        // Force TLS 1.3 with AES-GCM suites: constant 16-byte record expansion,
-        // which is what makes S7comm+ fragmentation sizing deterministic.
-        SSL_CTX_set_min_proto_version(_ctx, TLS1_3_VERSION);
-        SSL_CTX_set_max_proto_version(_ctx, TLS1_3_VERSION);
-        if (SSL_CTX_set_ciphersuites(_ctx, "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256") != 1)
-            throw S7cpException(Error::TlsError, sslErr("set_ciphersuites"));
+            // Force TLS 1.3 with AES-GCM suites: constant 16-byte record expansion,
+            // which is what makes S7comm+ fragmentation sizing deterministic.
+            SSL_CTX_set_min_proto_version(_ctx, TLS1_3_VERSION);
+            SSL_CTX_set_max_proto_version(_ctx, TLS1_3_VERSION);
+            if (SSL_CTX_set_ciphersuites(_ctx, "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256") != 1)
+                throw S7cpException(Error::TlsError, sslErr("set_ciphersuites"));
 
-        // Restrict key-exchange groups to classic ECDHE. OpenSSL 3.5+ offers a
-        // post-quantum hybrid group (X25519MLKEM768) by default whose key_share is
-        // ~1.2 KB; that inflates the ClientHello past the negotiated COTP TPDU size
-        // and the PLC drops the connection. Classic groups keep it in one TPDU.
-        if (SSL_CTX_set1_groups_list(_ctx, "x25519:secp256r1:secp384r1") != 1)
-            throw S7cpException(Error::TlsError, sslErr("set1_groups_list"));
+            // Restrict key-exchange groups to classic ECDHE. OpenSSL 3.5+ offers a
+            // post-quantum hybrid group (X25519MLKEM768) by default whose key_share is
+            // ~1.2 KB; that inflates the ClientHello past the negotiated COTP TPDU size
+            // and the PLC drops the connection. Classic groups keep it in one TPDU.
+            if (SSL_CTX_set1_groups_list(_ctx, "x25519:secp256r1:secp384r1") != 1)
+                throw S7cpException(Error::TlsError, sslErr("set1_groups_list"));
 
+        }
         // PLC certificates can be self-signed. Check the exact leaf certificate
         // after TLS proves key possession, before any S7 session or login.
         _ssl = SSL_new(_ctx);
@@ -52,7 +57,8 @@ TlsChannel::TlsChannel(Cotp& cotp) : _cotp(cotp) {
         if (!_rbio || !_wbio) throw S7cpException(Error::TlsError, "BIO_new failed");
         SSL_set_bio(_ssl, _rbio, _wbio); // takes ownership of both BIOs
         biosAttached = true;
-        SSL_set_connect_state(_ssl);
+        if (server) SSL_set_accept_state(_ssl);
+        else SSL_set_connect_state(_ssl);
     } catch (...) {
         if (!biosAttached) {
             if (_rbio) BIO_free(_rbio);
@@ -103,35 +109,38 @@ void TlsChannel::verifyFingerprint(const std::string& expected, const std::strin
             "PLC certificate not trusted. Verify this SHA-256 fingerprint independently before configuring it: " + actual);
 }
 
-void TlsChannel::handshake(const std::string& certificateSha256) {
+void TlsChannel::accept() {
+    negotiate();
+    pumpOutgoing();
+}
+
+void TlsChannel::negotiate() {
     for (;;) {
         int ret = SSL_do_handshake(_ssl);
-        if (ret == 1) {
-            X509* cert = SSL_get0_peer_certificate(_ssl);
-            unsigned char digest[EVP_MAX_MD_SIZE];
-            unsigned int len = 0;
-            if (!cert || X509_digest(cert, EVP_sha256(), digest, &len) != 1 || len != 32)
-                throw S7cpException(Error::TlsHandshakeFailed, "cannot fingerprint the PLC certificate");
-            constexpr char hex[] = "0123456789abcdef";
-            std::string actual;
-            for (unsigned int n = 0; n < len; ++n) {
-                actual += hex[digest[n] >> 4];
-                actual += hex[digest[n] & 15];
-            }
-            verifyFingerprint(certificateSha256, actual);
-            pumpOutgoing(); // flush any final flight
-            return;
-        }
+        if (ret == 1) return;
         int err = SSL_get_error(_ssl, ret);
-        if (err == SSL_ERROR_WANT_READ) {
-            pumpOutgoing();   // send our flight first
-            feedOneTpdu();    // then wait for the peer's
-        } else if (err == SSL_ERROR_WANT_WRITE) {
-            pumpOutgoing();
-        } else {
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
             throw S7cpException(Error::TlsHandshakeFailed, sslErr("SSL_do_handshake"));
-        }
+        pumpOutgoing();
+        if (err == SSL_ERROR_WANT_READ) feedOneTpdu();
     }
+}
+
+void TlsChannel::handshake(const std::string& certificateSha256) {
+    negotiate();
+    X509* cert = SSL_get0_peer_certificate(_ssl);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (!cert || X509_digest(cert, EVP_sha256(), digest, &len) != 1 || len != 32)
+        throw S7cpException(Error::TlsHandshakeFailed, "cannot fingerprint the PLC certificate");
+    constexpr char hex[] = "0123456789abcdef";
+    std::string actual;
+    for (unsigned int n = 0; n < len; ++n) {
+        actual += hex[digest[n] >> 4];
+        actual += hex[digest[n] & 15];
+    }
+    verifyFingerprint(certificateSha256, actual);
+    pumpOutgoing();
 }
 
 void TlsChannel::send(const uint8_t* plain, size_t len) {

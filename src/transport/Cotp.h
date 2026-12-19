@@ -22,6 +22,7 @@ public:
 
     /// Perform the TPKT/COTP connection request and expect a Connection Confirm.
     void connect();
+    void accept();
 
     /// Send one COTP DT TPDU carrying `payload` (a whole S7comm+/TLS record set).
     void sendTpdu(const uint8_t* payload, size_t len);

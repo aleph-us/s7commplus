@@ -72,6 +72,30 @@ void Cotp::connect() {
     }
 }
 
+void Cotp::accept() {
+    uint8_t header[4];
+    _sock.recvAll(header, sizeof(header));
+    const size_t length = (header[2] << 8) | header[3];
+    if (header[0] != kTpktVersion || header[1] != 0 || length < 11 || length > 260)
+        throw S7cpException(Error::CotpConnectFailed, "invalid TPKT request");
+    std::vector<uint8_t> cr(length - 4);
+    _sock.recvAll(cr.data(), cr.size());
+    if (cr[0] != length - 5 || cr[1] != 0xe0)
+        throw S7cpException(Error::CotpConnectFailed, "expected COTP connection request");
+    bool matched = false;
+    for (size_t pos = 7; pos + 2 <= cr.size();) {
+        uint8_t code = cr[pos++];
+        uint8_t n = cr[pos++];
+        if (pos + n > cr.size())
+            throw S7cpException(Error::CotpConnectFailed, "invalid COTP parameter");
+        if (code == 0xc2) matched = std::string(cr.begin() + pos, cr.begin() + pos + n) == kRemoteTsap;
+        pos += n;
+    }
+    if (!matched) throw S7cpException(Error::CotpConnectFailed, "unknown TSAP");
+    const uint8_t cc[] = {3, 0, 0, 14, 9, kCotpCc, cr[4], cr[5], 0, 1, 0, 0xc0, 1, 10};
+    _sock.sendAll(cc, sizeof(cc));
+}
+
 void Cotp::sendTpdu(const uint8_t* payload, size_t len) {
     if (len > 0xffffu - kTpktCotpHeader)
         throw S7cpException(Error::ProtocolError,

@@ -34,6 +34,9 @@ set(SRCS
 	src/proto/GetVarSubstreamed.cpp
 	src/proto/TypeInfo.cpp
 	src/client/Client.cpp
+	src/proto/TagValue.cpp
+	src/server/Server.cpp
+	src/server/Model.cpp
 )
 
 # OpenSSL >= 3 for the TLS 1.3 channel and the legitimation crypto.

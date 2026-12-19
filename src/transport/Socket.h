@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,6 +14,8 @@ namespace s7cp::transport {
 class Socket {
 public:
     Socket() = default;
+    Socket(uintptr_t borrowed, const std::atomic<bool>& stopping):
+        _fd(static_cast<Handle>(borrowed)), _stopping(&stopping) {}
     ~Socket();
 
     Socket(const Socket&) = delete;
@@ -41,6 +44,7 @@ private:
     static const Handle kInvalid = -1;
 #endif
     Handle _fd = kInvalid;
+    const std::atomic<bool>* _stopping = nullptr; // non-null for a borrowed server socket
     int _readTimeoutMs = 5000;
 };
 
