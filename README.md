@@ -1,6 +1,6 @@
 # s7commplus
 
-C++ client for the Siemens **S7comm-plus** protocol: symbolic (tag based)
+C++20 client, read-only CPU monitor and simulator engine for the Siemens **S7comm-plus** protocol: symbolic (tag based)
 access to **optimized data blocks** on S7-1200/1500 PLCs. It browses the
 symbolic address book of the PLC and reads and writes variables by name,
 without turning off block optimization on the PLC.
@@ -21,6 +21,31 @@ library. Codec tests use a separate, uninstalled shared library to
 exercise private interfaces without embedding the implementation in an
 executable. Both targets stay shared even with `BUILD_SHARED_LIBS=OFF`.
 
+## Building and testing
+
+The standalone build needs a C++20 compiler, CMake 3.16 or later and
+OpenSSL 3. No PLC, POCO or Devs checkout is needed for the tests.
+
+On Linux, enter the pinned environment with `nix-shell --pure`. On
+Windows, use a Visual Studio developer prompt with Ninja and OpenSSL
+on the search path. Set `OPENSSL_ROOT_DIR` if needed.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix ./stage
+```
+
+The diagnostic client is built in `build/bin`. To use the installed library,
+pass its installation prefix in `CMAKE_PREFIX_PATH` to a CMake project.
+See [the consumer test](tests/consumer/CMakeLists.txt).
+
+```cmake
+find_package(s7commplus 1 CONFIG REQUIRED)
+target_link_libraries(my_application PRIVATE s7commplus::s7commplus)
+```
+
 ## Supported PLCs
 
 Connections always run over TLS 1.3, so the PLC needs firmware with secure
@@ -37,41 +62,23 @@ management (firmware V3.1 and newer).
 
 ## CPU information, cycle times, mode and clock
 
-The Plus client uses the same pinned TLS session for CPU requests and
-symbolic access. On the POCO side, call `S7PlusClient::cpuInfo()` for
-the order number, firmware and station name. `plcStatus()` reads the
-current operating mode from CPU diagnostics. An intermediate mode maps
-to `PLCStatus::Unknown`. A failed request raises a client exception.
-`ping()` reports the effective session protection level.
-
-Call `cycleTimes()` on either client to read the last, shortest and longest
-program cycles and the configured minimum and monitoring time. One
-nonrecursive Explore request selects the five execution unit attributes.
-The durations use `std::chrono::nanoseconds`. Missing timings raise an exception
-so a failed read cannot be mistaken for a zero-duration cycle.
+`s7cp::Client` reads the order number, firmware and station name with
+`cpuInfo()`. `plcStatus()` reports the diagnostic operating mode and
+`protectionLevel()` reads effective session protection. `cycleTimes()`
+reads the last, shortest and longest cycles, configured minimum and
+monitoring limit in a single request. Durations use `std::chrono::nanoseconds`.
+Missing diagnostics raise an exception. `s7cp::CpuMonitor` exposes only
+these read-only operations over pinned TLS.
 
 `plcStop()` and `plcStart()` each submit one request. Check `plcStatus()`
-to confirm the transition. Acknowledgment alone does not establish the
-current mode. The CPU enforces access rights and selector restrictions.
-Do not retry a control request after a timeout without checking state.
+to confirm the transition. The CPU enforces access rights and selector
+restrictions. Check actual state before retrying after a timeout.
+`getPLCDateTime()` and `setPLCDateTime()` use UTC nanoseconds since the
+Unix epoch.
 
-`getPLCDateTime()` and `setPLCDateTime()` use UTC. The POCO interface
-uses `Poco::DateTime` with microsecond precision. The underlying
-`s7cp::Client` uses nanoseconds since the Unix epoch. The POCO method
-`setPLCSystemDateTime()` copies the computer's current UTC time to the PLC.
-
-Watch uses the separate read-only `s7cp::CpuMonitor` interface. Set
-`s7.protocol` to `s7plus` and enter the independently verified SHA-256
-certificate fingerprint in `s7.certificateSha256`. Watch identifies the
-station and collects operating mode and protection. The S7_Cycle module
-displays fractional milliseconds and alerts when the longest cycle exceeds
-80% or 95% of the monitoring time. Classic S7 remains the default.
-
-The [opt-in PLCSIM exercise](../testsuite/plcsim/README.md) covers
-operating mode and clock changes. These operations were verified on an
-S7-1500 instance in PLCSIM Advanced V7. CPU diagnostics can vary with
-firmware. This interface does not implement arbitrary classic SZL queries
-or block transfer.
+The CPU diagnostics were exercised on an S7-1500 in PLCSIM Advanced V7.
+Support may vary with firmware. The library does not implement arbitrary
+classic SZL queries or program block transfer.
 
 ## Layout
 
@@ -80,7 +87,8 @@ include/s7cp/      public API (Client, tags, values, errors)
 src/core/          byte buffer, VLQ, S7comm-plus framing and reassembly
 src/transport/     socket, TPKT/COTP, TLS 1.3 channel, transport
 src/proto/         PDUs, value codecs, type-info parsing, object ids
-src/client/        s7cp::Client (browse / read / write by symbol)
+src/client/        s7cp::Client and s7cp::CpuMonitor
+src/server/        simulation protocol engine with host-provided sockets
 tools/s7cp-cli/    command line client for diagnostics
 tests/             unit tests, no PLC needed
 tests/data/plc/    TIA Portal sources of the test programs

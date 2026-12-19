@@ -1,0 +1,6 @@
+/build*/
+/out/
+/stage/
+.vs/
+.vscode/
+!tests/data/**/*.db

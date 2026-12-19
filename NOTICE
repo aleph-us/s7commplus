@@ -1,0 +1,13 @@
+s7commplus
+
+C++ adaptation of S7CommPlusDriver by Thomas Wiens
+https://github.com/thomas-v2/S7CommPlusDriver
+Copyright (C) 2023 Thomas Wiens
+
+The C++ port and extensions were developed by Aleph ONE Software Engineering LLC
+in 2026. Changes include symbolic reads and writes, certificate verification,
+CPU diagnostics and a simulator protocol engine. The original TIA test sources
+are identified in tests/data/plc/README.md.
+
+Distributed under the GNU Lesser General Public License version 3 or later.
+See lgpl-3.0.txt and gpl.txt.

@@ -3,8 +3,8 @@
 TIA Portal source files (`.db` datablocks, `.scl` blocks) for generating a test
 program that contains every datatype, with min/max and sample values per type.
 
-Taken unchanged from the original project (see `README.md` of this library).
-Do not edit.
+The S7-1200 and S7-1500 sets are unchanged from S7CommPlusDriver.
+The verify directory contains additional fixtures for this C++ port.
 
 Used two ways:
 

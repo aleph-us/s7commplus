@@ -1,0 +1,12 @@
+# Smoke test on an installed SDK, without access to the source tree's include paths.
+cmake_minimum_required(VERSION 3.16)
+project(consumer LANGUAGES CXX)
+find_package(s7commplus 1 CONFIG REQUIRED)
+get_target_property(kind s7commplus::s7commplus TYPE)
+if(NOT kind STREQUAL "SHARED_LIBRARY")
+	message(FATAL_ERROR "Expected the shared library")
+endif()
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE s7commplus::s7commplus)
+enable_testing()
+add_test(NAME installed-library COMMAND consumer)
