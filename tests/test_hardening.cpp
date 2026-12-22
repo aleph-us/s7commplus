@@ -16,6 +16,17 @@
 #include "proto/TagValue.h"
 #include "proto/Constants.h"
 #include "proto/TypeInfo.h"
+#include "server/Model.h"
+#include "transport/Cotp.h"
+
+#ifndef _WIN32
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 using namespace s7cp;
 using namespace s7cp::core;
@@ -79,19 +90,70 @@ TEST_CASE(frame_zero_length_system_event_mid_pdu) {
 
 // --- decode bounds -----------------------------------------------------------
 
-TEST_CASE(decode_struct_nesting_depth_limited) {
-    // 40 nested structs: must throw a protocol error, not overflow the stack.
+namespace {
+
+Error decodeError(const std::vector<uint8_t>& bytes, std::string* message = nullptr) {
+    ByteReader r(bytes);
+    try {
+        proto::decodeValue(r);
+    } catch (const S7cpException& e) {
+        if (message) *message = e.what();
+        return e.error();
+    }
+    CHECK(r.eof());
+    return Error::Ok;
+}
+
+// A Null value inside nested structs that have one member each.
+std::vector<uint8_t> nestedStructs(int depth) {
     ByteWriter w;
-    const int depth = 40;
     for (int i = 0; i < depth; ++i) {
         w.u8(0);                  // flags
         w.u8(proto::dtype::Struct);
         w.u32(1);                 // non-packed struct id
         vlq::encodeU32(w, 100);   // member id
     }
-    w.u8(0); // innermost value: flags of a Null scalar (never reached)
-    ByteReader r(w.data());
-    CHECK(throwsS7cp([&] { proto::decodeValue(r); }));
+    w.u8(0);
+    w.u8(proto::dtype::Null);
+    for (int i = 0; i < depth; ++i) vlq::encodeU32(w, 0); // end of the members
+    return w.data();
+}
+
+} // namespace
+
+TEST_CASE(decode_struct_nesting_depth_limited) {
+    // Too many nested structs must not overflow the stack.
+    CHECK_EQ(int(decodeError(nestedStructs(32))), int(Error::Ok));
+    CHECK_EQ(int(decodeError(nestedStructs(33))), int(Error::ProtocolError));
+}
+
+TEST_CASE(decode_refuses_arrays_of_null) {
+    // The elements take no input, so a short message could claim any number.
+    ByteWriter array;
+    array.u8(proto::dflags::Array);
+    array.u8(proto::dtype::Null);
+    vlq::encodeU32(array, 1000);
+    CHECK_EQ(int(decodeError(array.data())), int(Error::Unsupported));
+
+    // None of these arrays is longer than the rest of the message.
+    ByteWriter w;
+    w.u8(0);
+    w.u8(proto::dtype::Struct);
+    w.u32(1);
+    for (uint32_t id = 1; id <= 100; ++id) {
+        vlq::encodeU32(w, id);
+        w.u8(proto::dflags::Array);
+        w.u8(proto::dtype::Null);
+        vlq::encodeU32(w, 1);
+    }
+    vlq::encodeU32(w, 0);
+    CHECK_EQ(int(decodeError(w.data())), int(Error::Unsupported));
+}
+
+TEST_CASE(decode_error_names_the_type_in_hexadecimal) {
+    std::string message;
+    CHECK_EQ(int(decodeError({0, proto::dtype::Variant}, &message)), int(Error::Unsupported));
+    CHECK(message.find("0x16 ") != std::string::npos);
 }
 
 TEST_CASE(decode_huge_array_count_fails_with_short_read) {
@@ -109,9 +171,86 @@ TEST_CASE(decode_huge_array_count_fails_with_short_read) {
     } catch (const S7cpException& e) {
         threw = true;
         CHECK_EQ(int(e.error()), int(Error::ShortRead));
+        // It fails before it reserves memory. A system can grant far more than it has.
+        CHECK(std::string(e.what()).find("longer than the message") != std::string::npos);
     }
     CHECK(threw);
 }
+
+#ifndef _WIN32
+// --- transport on a socket pair ----------------------------------------------
+
+namespace {
+
+// A client socket. The test is the other side.
+struct Link {
+    int fd[2] = {-1, -1};
+    const std::atomic<bool> stopping{false};
+    transport::Socket socket;
+
+    explicit Link(int timeoutMs) : socket(open(), stopping) { socket.setReadTimeout(timeoutMs); }
+
+    ~Link() {
+        ::close(fd[0]);
+        ::close(fd[1]);
+    }
+
+    uintptr_t open() {
+        CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd), 0);
+        return static_cast<uintptr_t>(fd[0]);
+    }
+
+    void write(const std::vector<uint8_t>& bytes) {
+        CHECK_EQ(::write(fd[1], bytes.data(), bytes.size()), ssize_t(bytes.size()));
+    }
+};
+
+template <typename Fn>
+Error errorOf(Fn&& fn) {
+    try {
+        fn();
+    } catch (const S7cpException& e) {
+        return e.error();
+    }
+    return Error::Ok;
+}
+
+} // namespace
+
+TEST_CASE(socket_send_has_a_time_limit) {
+    // The other side reads nothing.
+    Link link(100);
+    const std::vector<uint8_t> data(8 * 1024 * 1024);
+    CHECK_EQ(int(errorOf([&] { link.socket.sendAll(data.data(), data.size()); })), int(Error::Timeout));
+}
+
+TEST_CASE(cotp_packet_type) {
+    const std::map<uint8_t, Error> types{
+        {0xf0, Error::Ok}, {0x80, Error::TcpReceiveFailed}, {0x70, Error::ProtocolError}};
+    for (const auto& [type, error] : types) {
+        Link link(5000);
+        link.write({3, 0, 0, 8, 2, type, 0x80, 1});
+        transport::Cotp cotp(link.socket);
+        CHECK_EQ(int(errorOf([&] { cotp.recvTpdu(); })), int(error));
+    }
+}
+
+TEST_CASE(cotp_packet_has_one_time_limit) {
+    // Each byte is in time, but the whole packet is not.
+    Link link(100);
+    std::thread sender([&] {
+        std::vector<uint8_t> packet{3, 0, 0, 30, 2, 0xf0, 0x80};
+        packet.resize(30);
+        for (uint8_t byte : packet) {
+            link.write({byte});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+    transport::Cotp cotp(link.socket);
+    CHECK_EQ(int(errorOf([&] { cotp.recvTpdu(); })), int(Error::Timeout));
+    sender.join();
+}
+#endif
 
 // --- SystemEvent parsing -----------------------------------------------------
 
@@ -183,6 +322,20 @@ TEST_CASE(sysevent_undecodable_struct_is_fatal) {
     w.u8(0); w.u8(0); w.u8(0); w.u8(0x77); // bogus datatype
     proto::SystemEventInfo ev = proto::parseSystemEvent(w.data());
     CHECK(ev.fatal);
+}
+
+TEST_CASE(sysevent_refuses_an_array_of_null) {
+    ByteWriter w = sysEventPrefix(0);
+    w.u8(0); w.u8(0); w.u8(0); w.u8(proto::dtype::Struct);
+    w.u32(1);
+    w.u32(1);
+    w.u8(0); w.u8(proto::dflags::Array); w.u8(0); w.u8(proto::dtype::Null);
+    w.u32(1);                      // number of elements
+    w.u32(40305);
+    w.u8(0); w.u8(0); w.u8(0); w.u8(proto::dtype::LInt);
+    w.u64(0);
+    w.u32(0);
+    CHECK(proto::parseSystemEvent(w.data()).fatal);
 }
 
 TEST_CASE(sysevent_truncated_is_fatal) {
@@ -259,17 +412,92 @@ TEST_CASE(symbolic_writes_require_typed_values_in_range)
 }
 
 
-TEST_CASE(browse_rejects_refused_explore_and_oversize_arrays)
+namespace {
+
+std::vector<uint8_t> exploreReply(uint64_t status, const std::vector<uint8_t>& objects)
 {
-	CHECK(throwsS7cp([] { proto::parseTypeInfoContainer({2, proto::opcode::Response, 0, 0,
-		static_cast<uint8_t>(proto::func::Explore >> 8), static_cast<uint8_t>(proto::func::Explore),
-		0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0}); }));
-	proto::TypeInfoBlock block;
-	block.relationId = 1;
-	auto& var = block.variables.emplace_back();
-	var.offset.kind = proto::OffsetInfo::Array1Dim;
-	var.offset.arrayElementCount = 1000000;
-	CHECK(throwsS7cp([&] { proto::expandSymbols({block}, 1); }));
+	ByteWriter w;
+	w.u8(2);
+	w.u8(proto::opcode::Response);
+	w.u16(0);
+	w.u16(proto::func::Explore);
+	w.u16(0);
+	w.u16(1); // sequence number
+	w.u8(0);
+	vlq::encodeU64(w, status);
+	w.u32(0);
+	vlq::encodeU32(w, 2); // integrity id
+	w.bytes(objects);
+	return w.data();
+}
+
+} // namespace
+
+
+TEST_CASE(refused_explore_keeps_its_status)
+{
+	const uint64_t status = 0x4000000000008012;
+	const auto resp = proto::parseTypeInfoContainer(exploreReply(status, {}));
+	CHECK_EQ(resp.sequenceNumber, uint16_t(1));
+	CHECK_EQ(resp.returnValue, status);
+	CHECK(resp.blocks.empty());
+}
+
+
+TEST_CASE(browse_leaves_out_an_oversize_array)
+{
+	proto::TypeInfoBlocks blocks;
+	auto& variables = blocks[1].variables;
+	proto::TypeInfoVariable large{"Large", 1, proto::softdt::Int, {}, 0};
+	large.offset.kind = proto::OffsetInfo::Array1Dim;
+	large.offset.arrayElementCount = 1000000;
+	variables.push_back(large);
+	variables.push_back({"Speed", 2, proto::softdt::Int, {}, 0});
+	auto huge = large;
+	huge.name = "Huge";
+	huge.offset.kind = proto::OffsetInfo::ArrayMDim;
+	huge.offset.mdimArrayElementCount[0] = huge.offset.mdimArrayElementCount[1] = 65536;
+	variables.push_back(huge);
+	auto small = large; // the list stays incomplete when a later array fits
+	small.name = "Small";
+	small.lid = 3;
+	small.offset.arrayElementCount = 2;
+	variables.push_back(small);
+	CHECK(proto::findSymbol(blocks, 1, ".Huge").empty());
+
+	bool truncated = false;
+	const auto vars = proto::expandSymbols(blocks, 1, proto::maxSymbols, &truncated);
+	CHECK(truncated);
+	CHECK_EQ(vars.size(), size_t(3));
+	CHECK_EQ(vars.at(0).name, std::string(".Speed"));
+	// A read of one element does not need the list.
+	const auto last = proto::findSymbol(blocks, 1, ".Large[999999]");
+	CHECK_EQ(last.size(), size_t(1));
+	CHECK(last.at(0).lids == std::vector<uint32_t>({1, 999999}));
+}
+
+
+TEST_CASE(simulator_describes_a_block_with_many_members)
+{
+	Field block;
+	block.name = "Large";
+	for (int i = 0; i < 10000; ++i)
+	{
+		auto& field = block.members.emplace_back();
+		field.name = "Member" + std::to_string(i);
+		field.softType = proto::softdt::Int;
+	}
+	const server::Model model({block}, 32);
+	const auto blocks = proto::parseTypeInfoContainer(exploreReply(0, model.types)).blocks;
+	CHECK_EQ(blocks.size(), size_t(1));
+	const auto& members = blocks.begin()->second.variables;
+	CHECK_EQ(members.size(), block.members.size());
+	for (size_t i = 0; i < members.size(); ++i)
+	{
+		if (members[i].name == block.members[i].name && members[i].lid == i + 2) continue;
+		s7cptest::fail(__FILE__, __LINE__, "wrong member " + members[i].name);
+		break;
+	}
 }
 
 

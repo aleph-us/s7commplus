@@ -4,10 +4,11 @@
 
 #include "proto/TypeInfo.h"
 
-#include <map>
+#include <charconv>
+#include <utility>
 
+#include "core/Hex.h"
 #include "core/Vlq.h"
-#include "proto/Constants.h"
 #include "proto/Decode.h"
 #include "proto/ObjectModel.h"
 #include "s7cp/Errors.h"
@@ -148,8 +149,7 @@ constexpr int kMaxObjectDepth = 32;
 // Recursively walk an object (its StartOfObject marker already consumed and the
 // header already read into `relationId`), collecting a TypeInfoBlock when the
 // object carries both a VartypeList and a VarnameList.
-void walkObject(ByteReader& r, uint32_t relationId, std::vector<TypeInfoBlock>& out,
-                int depth) {
+void walkObject(ByteReader& r, uint32_t relationId, TypeInfoBlocks& out, int depth) {
     if (depth >= kMaxObjectDepth)
         throw S7cpException(Error::ProtocolError, "type-info: object nesting too deep");
     std::vector<VartypeElement> types;
@@ -180,7 +180,7 @@ void walkObject(ByteReader& r, uint32_t relationId, std::vector<TypeInfoBlock>& 
             continue;
         } else {
             throw S7cpException(Error::Unsupported,
-                "type-info: element 0x" + std::to_string(tag) + " not supported");
+                "type-info: element " + core::hex(tag) + " not supported");
         }
     }
 
@@ -191,38 +191,26 @@ void walkObject(ByteReader& r, uint32_t relationId, std::vector<TypeInfoBlock>& 
         for (size_t i = 0; i < n; ++i)
             block.variables.push_back(
                 {names[i], types[i].lid, types[i].softdatatype, types[i].offset, types[i].symbolCrc});
-        out.push_back(std::move(block));
+        out.emplace(relationId, std::move(block));
     }
 }
 
 } // namespace
 
-std::vector<TypeInfoBlock> parseTypeInfoContainer(const std::vector<uint8_t>& pdu) {
+TypeInfoResponse parseTypeInfoContainer(const std::vector<uint8_t>& pdu) {
     ByteReader r(pdu);
-    r.u8(); // protocol version
-    if (r.u8() != opcode::Response)
-        throw S7cpException(Error::ProtocolError, "type-info: not a Response");
-    r.u16(); // reserved
-    if (r.u16() != func::Explore)
-        throw S7cpException(Error::ProtocolError, "type-info: wrong function code");
-    r.u16(); // reserved
-    r.u16(); // sequence number
-    r.u8();  // transport flags
-    if (core::vlq::decodeU64(r) != 0)
-        throw S7cpException(Error::PlcError, "PLC refused type information");
-    r.u32();                  // explore id
-    core::vlq::decodeU32(r);  // integrity id
-
-    std::vector<TypeInfoBlock> blocks;
+    TypeInfoResponse resp;
+    parseExploreHeader(r, resp);
+    if (resp.returnValue != 0) return resp;
     while (!r.eof() && *r.cursor() == elem::StartOfObject) {
         r.u8(); // StartOfObject
         uint32_t rid = r.u32();
         core::vlq::decodeU32(r);  // ClassId
         core::vlq::decodeU32(r);  // ClassFlags
         core::vlq::decodeU32(r);  // AttributeId
-        walkObject(r, rid, blocks, 0);
+        walkObject(r, rid, resp.blocks, 0);
     }
-    return blocks;
+    return resp;
 }
 
 // --- symbol expansion (Browser.AddSubNodes + AddFlatSubnodes) ---------------
@@ -232,8 +220,11 @@ namespace {
 constexpr int kMaxDepth = 16; // guards against cyclic relation ids
 
 struct Expander {
-    std::map<uint32_t, const TypeInfoBlock*> byRid;
-    std::vector<ExpandedVar> out;
+    const TypeInfoBlocks& blocks;
+    size_t limit;                        // collect at most this many symbols
+    const std::string* wanted = nullptr; // collect only this symbol
+    std::vector<ExpandedVar> out{};
+    bool truncated = false;
 
     // Leaf datatypes exposed as symbols.
     static bool supported(uint8_t sdt) {
@@ -261,47 +252,90 @@ struct Expander {
         }
     }
 
-    void leaf(std::string name, std::vector<uint32_t> lids, uint8_t sdt, uint32_t crc) {
-        if (out.size() >= 100000)
-            throw S7cpException(Error::Unsupported, "Type contains more than 100000 symbols");
-        if (supported(sdt))
-            out.push_back({std::move(name), std::move(lids), sdt, crc});
+    /// True for a node that is read as one value: without a related block, or
+    /// when that block is missing (packed system types). A complete packed DTL is
+    /// preserved alongside its browsable fields.
+    bool isLeaf(const TypeInfoVariable& var, int depth) const {
+        const uint32_t rid = var.offset.relationId;
+        const bool dtl = var.softdatatype == softdt::DTL && rid == dtlTypeId;
+        return supported(var.softdatatype) &&
+               (!var.offset.hasRelation() || dtl || !blocks.count(rid) || depth + 1 >= kMaxDepth);
     }
 
-    /// Expand into the block `rid` refers to. Missing blocks end the recursion:
-    /// the caller's node then stays a leaf (if its datatype is supported).
-    /// Returns false when the block is unknown.
-    bool expandInto(uint32_t rid, const std::string& prefix,
+    /// Expand into the block `rid` refers to. Missing blocks end the recursion.
+    void expandInto(uint32_t rid, const std::string& prefix,
                     const std::vector<uint32_t>& lids, int depth) {
-        auto it = byRid.find(rid);
-        if (it == byRid.end() || depth >= kMaxDepth) return false;
-        for (const auto& var : it->second->variables)
+        const auto it = blocks.find(rid);
+        if (it == blocks.end() || depth >= kMaxDepth) return;
+        for (const auto& var : it->second.variables) {
+            if (out.size() >= limit) {
+                truncated = true;
+                return;
+            }
             expandVariable(var, prefix, lids, depth);
-        return true;
+        }
+    }
+
+    /// Expand a variable that is no array, or one array element. The contents of
+    /// a struct / UDT / system type (DTL, IEC_TIMER, ...) / FB instance live in
+    /// the related block.
+    void expandNode(const TypeInfoVariable& var, const std::string& name,
+                    const std::vector<uint32_t>& path, int depth) {
+        if (isLeaf(var, depth) && (!wanted || name == *wanted)) {
+            if (out.size() < limit)
+                out.push_back({name, path, var.softdatatype, var.symbolCrc});
+            else
+                truncated = true;
+        }
+        if (var.offset.hasRelation())
+            expandInto(var.offset.relationId, name, path, depth + 1);
+    }
+
+    static int countDimensions(const OffsetInfo& oi) {
+        if (oi.is1Dim()) return 1;
+        int dims = 0;
+        for (int d = 0; d < 6; ++d)
+            if (oi.mdimArrayElementCount[d] > 0) ++dims;
+        return dims;
     }
 
     void expandVariable(const TypeInfoVariable& var, const std::string& prefix,
                         const std::vector<uint32_t>& lids, int depth) {
+        // The prefix always begins the wanted symbol, so compare only the rest.
+        if (wanted && (wanted->compare(prefix.size(), 1, ".") != 0 ||
+                       wanted->compare(prefix.size() + 1, var.name.size(), var.name) != 0))
+            return;
         std::string name = prefix + "." + var.name;
         std::vector<uint32_t> path = lids;
         path.push_back(var.lid);
         const OffsetInfo& oi = var.offset;
 
-        if ((oi.is1Dim() || oi.isMDim()) && oi.arrayElementCount > 100000)
-            throw S7cpException(Error::Unsupported, "Array exceeds browse limit: " + name);
+        if (!oi.is1Dim() && !oi.isMDim()) {
+            expandNode(var, name, path, depth);
+            return;
+        }
+        if (wanted) {
+            findElement(var, name, path, depth);
+            return;
+        }
+        // Every element takes at least one symbol.
+        if (oi.arrayElementCount > limit - out.size()) {
+            truncated = true;
+            return;
+        }
+        const size_t start = out.size();
+        const bool before = std::exchange(truncated, false);
         if (oi.is1Dim()) {
             // The access id always starts at 0, independent of the lower bound.
-            for (uint32_t i = 0; i < oi.arrayElementCount; ++i) {
+            for (uint32_t i = 0; i < oi.arrayElementCount && !truncated; ++i) {
                 std::string ename = name + "[" +
                     std::to_string(static_cast<int64_t>(i) + oi.arrayLowerBounds) + "]";
                 emitArrayElement(var, oi, ename, path, i, depth);
             }
-        } else if (oi.isMDim()) {
+        } else {
             // Flatten row-major with the PLC's id counting, including the
             // BBOOL padding of the innermost dimension to a multiple of 8.
-            int dims = 0;
-            for (int d = 0; d < 6; ++d)
-                if (oi.mdimArrayElementCount[d] > 0) ++dims;
+            const int dims = countDimensions(oi);
             if (!dims || !oi.arrayElementCount)
                 throw S7cpException(Error::ProtocolError, "Invalid dimensions for " + name);
             uint32_t id = 0, n = 1;
@@ -329,19 +363,60 @@ struct Expander {
                 }
                 ++id;
                 ++n;
-            } while (n <= oi.arrayElementCount);
-        } else if (oi.hasRelation()) {
-            // Struct / UDT / system type (DTL, IEC_TIMER, ...) / FB instance:
-            // contents live in the related block. If it's missing, the node
-            // itself stays a leaf (packed system types read as one value).
-            // Preserve the complete packed DTL alongside its browsable fields.
-            const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
-            if (dtl) leaf(name, path, var.softdatatype, var.symbolCrc);
-            if (!expandInto(oi.relationId, name, path, depth + 1) && !dtl)
-                leaf(name, path, var.softdatatype, var.symbolCrc);
-        } else {
-            leaf(name, path, var.softdatatype, var.symbolCrc);
+            } while (n <= oi.arrayElementCount && !truncated);
         }
+        if (truncated) out.resize(start); // no array without all its elements
+        truncated = truncated || before;
+    }
+
+    /// Follow the wanted symbol into one element without unrolling the array.
+    /// Without an index it names the array itself.
+    void findElement(const TypeInfoVariable& var, const std::string& name,
+                     const std::vector<uint32_t>& path, int depth) {
+        const OffsetInfo& oi = var.offset;
+        const int dims = countDimensions(oi);
+        // [0] is the innermost dimension.
+        const uint32_t* counts = oi.is1Dim() ? &oi.arrayElementCount : oi.mdimArrayElementCount;
+        const int32_t* bounds = oi.is1Dim() ? &oi.arrayLowerBounds : oi.mdimArrayLowerBounds;
+
+        if (wanted->size() == name.size()) {
+            ExpandedVar array{name, path, var.softdatatype, var.symbolCrc};
+            uint64_t total = dims ? 1 : 0;
+            for (int d = dims - 1; d >= 0; --d) {
+                total *= counts[d];
+                if (total > INT32_MAX) return;
+                array.dimensions.push_back(static_cast<int>(counts[d]));
+                array.lowerBounds.push_back(bounds[d]);
+            }
+            if (total && isLeaf(var, depth)) out.push_back(std::move(array));
+            return;
+        }
+
+        std::string element = name;
+        uint64_t id = 0, ordinal = 0;
+        for (int d = dims - 1; d >= 0; --d) {
+            // The number follows a bracket or a comma, which is checked at the end.
+            if (element.size() >= wanted->size()) return;
+            const char* end = wanted->data() + wanted->size();
+            int64_t index = 0;
+            if (std::from_chars(wanted->data() + element.size() + 1, end, index).ec != std::errc())
+                return;
+            element += d == dims - 1 ? '[' : ',';
+            element += std::to_string(index);
+
+            // An index below the lower bound wraps around to a large number.
+            const uint64_t i = static_cast<uint64_t>(index) - static_cast<uint64_t>(bounds[d]);
+            if (i >= counts[d]) return;
+            uint64_t row = counts[d];
+            if (d == 0 && oi.isMDim() && var.softdatatype == softdt::BBool)
+                row = (row + 7) / 8 * 8; // the padding described in expandVariable()
+            id = id * row + i;
+            ordinal = ordinal * counts[d] + i;
+            if (ordinal >= oi.arrayElementCount) return;
+        }
+        element += "]";
+        if (dims && wanted->compare(0, element.size(), element) == 0)
+            emitArrayElement(var, oi, element, path, static_cast<uint32_t>(id), depth);
     }
 
     void emitArrayElement(const TypeInfoVariable& var, const OffsetInfo& oi,
@@ -349,29 +424,28 @@ struct Expander {
                           uint32_t index, int depth) {
         std::vector<uint32_t> epath = path;
         epath.push_back(index);
-        if (oi.hasRelation()) {
-            // Array of struct/FB: an additional fixed 1 sits between the array
-            // index and the element's inner LIDs (see Browser eNodeType.StructArray).
-            epath.push_back(1);
-            const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
-            if (dtl) leaf(ename, epath, var.softdatatype, var.symbolCrc);
-            if (!expandInto(oi.relationId, ename, epath, depth + 1) && !dtl)
-                leaf(ename, epath, var.softdatatype, var.symbolCrc);
-        } else {
-            leaf(ename, epath, var.softdatatype, var.symbolCrc);
-        }
+        // Array of struct/FB: an additional fixed 1 sits between the array
+        // index and the element's inner LIDs (see Browser eNodeType.StructArray).
+        if (oi.hasRelation()) epath.push_back(1);
+        expandNode(var, ename, epath, depth);
     }
 };
 
 } // namespace
 
-std::vector<ExpandedVar> expandSymbols(const std::vector<TypeInfoBlock>& blocks,
-                                       uint32_t rootTypeInfoRid) {
-    Expander ex;
-    for (const auto& b : blocks)
-        ex.byRid.emplace(b.relationId, &b);
+std::vector<ExpandedVar> expandSymbols(const TypeInfoBlocks& blocks, uint32_t rootTypeInfoRid,
+                                       size_t limit, bool* truncated) {
+    Expander ex{blocks, limit};
     ex.expandInto(rootTypeInfoRid, "", {}, 0);
-    return ex.out;
+    if (truncated && ex.truncated) *truncated = true;
+    return std::move(ex.out);
+}
+
+std::vector<ExpandedVar> findSymbol(const TypeInfoBlocks& blocks, uint32_t rootTypeInfoRid,
+                                    const std::string& name) {
+    Expander ex{blocks, 2, &name};
+    ex.expandInto(rootTypeInfoRid, "", {}, 0);
+    return std::move(ex.out);
 }
 
 } // namespace s7cp::proto

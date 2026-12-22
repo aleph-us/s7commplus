@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "s7cp/Errors.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -29,17 +30,26 @@ public:
     bool isConnected() const noexcept { return _fd != kInvalid; }
 
     void setReadTimeout(int ms) { _readTimeoutMs = ms; }
-    int readTimeout() const;
+    int readTimeout() const { return _readTimeoutMs; }
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point limit() const
+        /// The end of a wait that starts now: the connection timeout, or the deadline
+        /// of connect(). Throws when that deadline has passed.
+    {
+        if (_deadline == Clock::time_point{}) return Clock::now() + std::chrono::milliseconds(_readTimeoutMs);
+        if (Clock::now() >= _deadline) throw S7cpException(Error::Timeout, "Connection deadline expired");
+        return _deadline;
+    }
     void beginConnect() { _deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(_readTimeoutMs); }
     void endConnect() { _deadline = {}; }
-    bool readable(int timeoutMs) const;
-        /// Waits for incoming transport data or a disconnect.
+    bool readable(Clock::time_point end) const;
+        /// Waits until end for incoming data or a disconnect. Looks once even when end has passed.
 
-    /// Send exactly `len` bytes. Throws on error.
+    /// Send exactly `len` bytes. Throws on error or timeout.
     void sendAll(const uint8_t* data, size_t len);
 
     /// Receive exactly `len` bytes into `buf`. Throws on error/timeout/EOF.
-    void recvAll(uint8_t* buf, size_t len);
+    void recvAll(uint8_t* buf, size_t len, Clock::time_point end);
 
 private:
 #ifdef _WIN32
@@ -49,6 +59,8 @@ private:
     using Handle = int;
     static const Handle kInvalid = -1;
 #endif
+    bool waitFor(short events, Clock::time_point end) const;
+
     Handle _fd = kInvalid;
     const std::atomic<bool>* _stopping = nullptr; // non-null for a borrowed server socket
     std::chrono::steady_clock::time_point _deadline;

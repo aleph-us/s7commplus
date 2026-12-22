@@ -36,6 +36,9 @@ struct GetMultiVariablesResponse {
     std::map<uint32_t, DecodedValue> values;   ///< item number -> value
     std::map<uint32_t, uint64_t> errors;       ///< item number -> error
     bool hasError() const { return (returnValue & 0x4000000000000000ULL) != 0; }
+    /// False for an item without a value and without an error. The PLC then refused
+    /// the whole request, and `returnValue` says why.
+    bool answered(uint32_t item) const { return values.count(item) || errors.count(item); }
 };
 
 GetMultiVariablesResponse parseGetMultiVariablesResponse(const std::vector<uint8_t>& pdu);

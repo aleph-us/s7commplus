@@ -29,7 +29,7 @@ public:
     void sendTpdu(const std::vector<uint8_t>& payload) { sendTpdu(payload.data(), payload.size()); }
 
     /// Receive one COTP DT TPDU, returning its data payload (framing stripped).
-    /// Skips empty (7-byte) keep-alive TPKTs.
+    /// Returns an empty result for an empty (7-byte) keep-alive packet.
     std::vector<uint8_t> recvTpdu();
 
     /// TPDU size (in bytes) the PLC granted in the Connection Confirm, read from

@@ -154,6 +154,12 @@ constexpr uint32_t NativeObjectsTheQAreaRid = 81;
 constexpr uint32_t NativeObjectsTheMAreaRid = 82;
 constexpr uint32_t NativeObjectsTheS7CountersRid = 83;
 constexpr uint32_t NativeObjectsTheS7TimersRid = 84;
+// Type-info RIDs of these areas.
+constexpr uint32_t IAreaTypeInfoRid = 0x90010000;
+constexpr uint32_t QAreaTypeInfoRid = 0x90020000;
+constexpr uint32_t MAreaTypeInfoRid = 0x90030000;
+constexpr uint32_t S7TimersTypeInfoRid = 0x90050000;
+constexpr uint32_t S7CountersTypeInfoRid = 0x90060000;
 constexpr uint32_t ClassOMSTypeInfoContainer = 534;
 constexpr uint32_t ObjectOMSTypeInfoContainer = 537;
 } // namespace ids

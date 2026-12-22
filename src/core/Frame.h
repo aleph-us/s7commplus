@@ -20,6 +20,7 @@ namespace s7cp::core {
 namespace frame {
 
 constexpr uint8_t kProtocolId = 0x72;
+constexpr size_t kMaxMessage = 64 * 1024 * 1024;
 
 // Known protocol-version bytes carried in the header/trailer.
 enum class Version : uint8_t {
@@ -53,6 +54,8 @@ public:
     /// fills `pdu` when a complete PDU is available; call again while it keeps
     /// returning true in case several PDUs arrived.
     bool feed(const uint8_t* data, size_t len, std::vector<uint8_t>& pdu);
+    uint8_t opcode() const { return _inProgress && _accum.size() > 1 ? _accum[1] : 0; }
+        /// Opcode of the PDU that is being assembled, or 0.
 
 private:
     std::vector<uint8_t> _accum;

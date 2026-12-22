@@ -17,6 +17,7 @@
 #define S7CP_Protocol_Explore_INCLUDED
 
 
+#include "core/ByteBuffer.h"
 #include "s7cp/CpuMonitor.h"
 #include <cstdint>
 #include <string>
@@ -65,6 +66,10 @@ struct ExploreHeader
 		return (returnValue & 0x4000000000000000ULL) != 0;
 	}
 };
+
+
+void parseExploreHeader(core::ByteReader& r, ExploreHeader& header);
+	/// Reads the common fields. The objects follow.
 
 
 struct ExploreResponse: ExploreHeader

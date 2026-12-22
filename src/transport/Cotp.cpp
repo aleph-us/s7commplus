@@ -3,7 +3,6 @@
 // TPKT/COTP handshake and DT framing.
 
 #include "transport/Cotp.h"
-#include <chrono>
 
 #include "s7cp/Errors.h"
 
@@ -44,15 +43,16 @@ void Cotp::connect() {
     _sock.sendAll(cr.data(), cr.size());
 
     // Expect a Connection Confirm.
+    const auto end = _sock.limit();
     uint8_t tpkt[4];
-    _sock.recvAll(tpkt, 4);
+    _sock.recvAll(tpkt, 4, end);
     if (tpkt[0] != kTpktVersion)
         throw S7cpException(Error::CotpConnectFailed, "bad TPKT in CC");
     uint16_t total = (static_cast<uint16_t>(tpkt[2]) << 8) | tpkt[3];
     if (total < kTpktCotpHeader || total > 512)
         throw S7cpException(Error::CotpConnectFailed, "implausible CC length");
     std::vector<uint8_t> rest(total - 4);
-    _sock.recvAll(rest.data(), rest.size());
+    _sock.recvAll(rest.data(), rest.size(), end);
     // rest[1] is the COTP PDU type (after the length byte).
     if (rest.size() < 2 || rest[1] != kCotpCc)
         throw S7cpException(Error::CotpConnectFailed, "no Connection Confirm");
@@ -67,7 +67,7 @@ void Cotp::connect() {
         uint8_t code = rest[p];
         uint8_t len = rest[p + 1];
         if (p + 2 + len > rest.size()) break;
-        if (code == kParamTpduSize && len == 1)
+        if (code == kParamTpduSize && len == 1 && rest[p + 2] >= 7 && rest[p + 2] <= 13)
             _tpduSize = 1u << rest[p + 2];
         p += 2 + len;
     }
@@ -75,12 +75,13 @@ void Cotp::connect() {
 
 void Cotp::accept() {
     uint8_t header[4];
-    _sock.recvAll(header, sizeof(header));
+    const auto end = _sock.limit();
+    _sock.recvAll(header, sizeof(header), end);
     const size_t length = (header[2] << 8) | header[3];
     if (header[0] != kTpktVersion || header[1] != 0 || length < 11 || length > 260)
         throw S7cpException(Error::CotpConnectFailed, "invalid TPKT request");
     std::vector<uint8_t> cr(length - 4);
-    _sock.recvAll(cr.data(), cr.size());
+    _sock.recvAll(cr.data(), cr.size(), end);
     if (cr[0] != length - 5 || cr[1] != 0xe0)
         throw S7cpException(Error::CotpConnectFailed, "expected COTP connection request");
     bool matched = false;
@@ -118,31 +119,23 @@ void Cotp::sendTpdu(const uint8_t* payload, size_t len) {
 }
 
 std::vector<uint8_t> Cotp::recvTpdu() {
-    using namespace std::chrono;
-    const auto end = steady_clock::now() + milliseconds(_sock.readTimeout());
-    for (;;) {
-        const auto left = ceil<milliseconds>(end - steady_clock::now()).count();
-        if (left <= 0)
-            throw S7cpException(Error::Timeout, "COTP response timeout");
-        uint8_t tpkt[4];
-        _sock.recvAll(tpkt, 4);
-        if (tpkt[0] != kTpktVersion)
-            throw S7cpException(Error::ProtocolError, "bad TPKT header");
-        uint16_t total = (static_cast<uint16_t>(tpkt[2]) << 8) | tpkt[3];
-        if (total < kTpktCotpHeader)
-            throw S7cpException(Error::ProtocolError, "short TPKT");
-
-        // Read the 3 COTP DT header bytes.
-        uint8_t cotp[3];
-        _sock.recvAll(cotp, 3);
-
-        size_t dataLen = total - kTpktCotpHeader;
-        if (dataLen == 0)
-            continue; // empty keep-alive, wait for the next
-        std::vector<uint8_t> data(dataLen);
-        _sock.recvAll(data.data(), data.size());
-        return data;
-    }
+    const auto end = _sock.limit();
+    uint8_t tpkt[4];
+    _sock.recvAll(tpkt, 4, end);
+    if (tpkt[0] != kTpktVersion)
+        throw S7cpException(Error::ProtocolError, "bad TPKT header");
+    const uint16_t total = (static_cast<uint16_t>(tpkt[2]) << 8) | tpkt[3];
+    if (total < kTpktCotpHeader)
+        throw S7cpException(Error::ProtocolError, "short TPKT");
+    uint8_t cotp[3];
+    _sock.recvAll(cotp, 3, end);
+    if (cotp[1] == 0x80)
+        throw S7cpException(Error::TcpReceiveFailed, "PLC sent a disconnect request");
+    if (cotp[1] != kCotpDt)
+        throw S7cpException(Error::ProtocolError, "unexpected COTP packet type " + std::to_string(cotp[1]));
+    std::vector<uint8_t> data(total - kTpktCotpHeader);
+    _sock.recvAll(data.data(), data.size(), end);
+    return data;
 }
 
 } // namespace s7cp::transport

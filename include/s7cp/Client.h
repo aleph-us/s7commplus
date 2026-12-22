@@ -56,9 +56,15 @@ public:
 	void connect(const std::string& host, uint16_t port = 102, int timeoutMs = 5000,
 		const std::string& password = "", const std::string& username = "",
 		const std::string& certificateSha256 = "");
-		/// Opens a TLS session, closing any previous connection. The timeout is
-		/// in milliseconds. Supply the SHA-256 fingerprint of the PLC
-		/// certificate even when the PLC requires no password.
+		/// Opens a TLS session, closing any previous connection. Supply the
+		/// SHA-256 fingerprint of the PLC certificate even when the PLC
+		/// requires no password.
+		///
+		/// The timeout in milliseconds covers all steps of the connection. It
+		/// starts anew for each address of a host name. A slow PLC needs a
+		/// longer one: the default leaves about 830 ms for each of its six
+		/// replies. Afterwards it limits the wait for each answer, and starts
+		/// anew with every part of a long answer.
 		///
 		/// If access is restricted, the client chooses the password login
 		/// method according to firmware. A user name requires firmware V3.1 or
@@ -75,10 +81,37 @@ public:
 		/// Returns whether the client has an open session without querying the
 		/// PLC.
 
-	std::vector<VarInfo> browse();
-		/// Fetches the symbolic address book from the PLC and refreshes the
-		/// cache used for reads and writes. Call again after changing the PLC
-		/// program.
+	std::vector<VarInfo> browse(bool* truncated = nullptr);
+		/// Fetches the symbolic address book from the PLC like refresh() and
+		/// lists its variables.
+		///
+		/// Lists at most 100,000 variables and no array without all its
+		/// elements. Sets truncated to whether the list is incomplete. The
+		/// variables that are missing can still be read and written.
+
+	void refresh();
+		/// Fetches the symbolic address book from the PLC and replaces the one
+		/// used for reads and writes. Call it after changing the PLC program.
+
+	VarInfo find(const std::string& symbol);
+		/// Describes one variable, loading the address book on first use. The
+		/// size of the PLC program does not matter. The name of an array
+		/// without an index describes the array, but not an array of structs.
+		///
+		/// Throws S7cpException with Error::Unsupported if the name is unknown
+		/// or ambiguous.
+
+	void setRefreshTime(std::chrono::milliseconds time,
+		std::chrono::milliseconds write = std::chrono::seconds(10));
+		/// Sets how old the address book can be when a variable without a known
+		/// program revision is read, 10 minutes by default. Such variables are
+		/// the inputs, outputs, bit memory, timers and counters, and those of a
+		/// data block without timestamps. The client cannot notice when a
+		/// download moves them, so an older address book is loaded again first.
+		/// For a write the limit is never longer than write.
+		///
+		/// The time also limits how long the PLC can refuse reads until the
+		/// address book is loaded again: an old address can be the reason.
 
 	std::vector<DatablockInfo> listDatablocks();
 		/// Returns the data blocks discovered on the PLC.
@@ -96,6 +129,9 @@ public:
 		/// unknown or rejected symbol does not prevent reading the other
 		/// symbols. A changed data block discards the batch and throws
 		/// Error::ProgramChanged. The next access refreshes the address book.
+		/// If the PLC refuses the whole request, the results say so. This does
+		/// not mean that the program changed. See setRefreshTime() for a PLC
+		/// that keeps refusing.
 
 	uint32_t softDatatype(const std::string& symbol);
 		/// Returns the Siemens data type identifier for the symbol.
@@ -110,8 +146,9 @@ public:
 		/// Resolves and encodes every item before sending the first write. A
 		/// PLC rejection or a transport error can leave some items written.
 		/// Checks the data block revisions before each write request. Changes
-		/// between the check and the write cannot be excluded. Stop writes
-		/// during downloads and browse again afterwards.
+		/// between the check and the write cannot be excluded. See
+		/// setRefreshTime() for variables without a revision. Stop writes
+		/// during downloads and refresh the address book afterwards.
 
 	uint32_t subscribe(const std::vector<std::string>& symbols, uint16_t cycleMs);
 		/// Requests change notifications for the specified symbols. The PLC
@@ -124,6 +161,12 @@ public:
 		/// Waits for a delivery on any subscription. Returns false on idle
 		/// timeout. Zero checks queued or immediately available data. Like
 		/// other client operations, serialize calls on the same session.
+		///
+		/// Pings the PLC when nothing has arrived from it for six times the
+		/// connection timeout, 30 s by default, and throws S7cpException if it
+		/// does not answer. The call can then take up to the connection timeout
+		/// longer. A wait of zero never pings. A caller that only uses such
+		/// waits must call ping() itself.
 
 	void unsubscribe(uint32_t subscription);
 		/// Deletes the subscription and discards its queued deliveries.

@@ -55,6 +55,10 @@ public:
                  const std::string& certificateSha256 = "");
 
     void close() noexcept;
+
+    /// Sets the timeout for the requests from now on, in milliseconds.
+    void setTimeout(int ms) { _sock.setReadTimeout(ms); }
+
     const std::string& deviceVersion() const;
     proto::DecodedValue cpuAttribute(uint32_t address);
     CycleTimes cycleTimes();
@@ -76,7 +80,10 @@ public:
     bool waitNotification(Notification& result, int timeoutMs);
 
     /// TLS exporter secret used by the legitimation step.
-    std::array<uint8_t, 32> exporterSecret() const { return _tls->exporterSecret(); }
+    std::array<uint8_t, 32> exporterSecret() const {
+        if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
+        return _tls->exporterSecret();
+    }
 
     /// Session id assigned by the PLC in the CreateObject handshake (0 until the
     /// session is open).
@@ -87,7 +94,9 @@ public:
     uint16_t nextSequenceNumber();
 
     /// List the datablocks on the PLC (Explore, filtered to the DB class). Each
-    /// entry's typeInfoRelId is filled by reading LID 1 of the block.
+    /// entry's typeInfoRelId is filled by reading LID 1 of the block. `revisions`
+    /// receives the timestamps of the blocks that have them. A download after this
+    /// call then always differs from them.
     std::vector<proto::DatablockEntry> listDatablocks(
         std::map<uint32_t, proto::BlockRevision>* revisions = nullptr);
 
@@ -95,7 +104,8 @@ public:
     /// PLC's TagsPerReadRequestMax are split into several round-trips and the
     /// results merged (item numbers stay 1-based over the whole address list).
     /// Per-item failures are reported in the response's `errors` map; only
-    /// transport/session errors throw.
+    /// transport/session errors throw. The items of a refused request are not
+    /// answered(), and `returnValue` is then the PLC's reason.
     proto::GetMultiVariablesResponse readValues(const std::vector<proto::ItemAddress>& addresses);
 
     /// Write variables (SetMultiVariables), split by TagsPerWriteRequestMax.
@@ -125,7 +135,7 @@ public:
     std::vector<uint8_t> fetchTypeInfoContainerRaw();
 
     /// Fetch and parse the type-info container into per-block variable lists.
-    std::vector<proto::TypeInfoBlock> browseTypeInfo();
+    proto::TypeInfoBlocks browseTypeInfo();
 
     /// S7comm+ payload budget per fragment, derived from the negotiated TPDU
     /// size minus TPKT/COTP/TLS/header/trailer overhead.
@@ -137,13 +147,25 @@ private:
     std::vector<uint8_t> recvPlainPdu();
 
     /// Best-effort DeleteObject of the own session so the PLC frees the slot.
-    void deleteSession() noexcept;
+    /// Waits at most `waitMs` for the answer, or not at all if it is 0.
+    void deleteSession(int waitMs) noexcept;
+
+    /// Deletes a subscription on the PLC.
+    void deleteObject(uint32_t id);
 
     /// Read the PLC's per-request tag limits (SystemLimits LID 1000/1001) after
     /// session setup; keeps the conservative defaults when the read fails.
     void readSystemLimits();
     void abortSession() noexcept;
-        /// Drops an invalid stream without waiting for DeleteObject.
+        /// Drops an invalid stream. Still asks the PLC to delete the session,
+        /// but does not wait for the answer.
+
+    /// The names, numbers and RIDs of the datablocks, without their types.
+    std::vector<proto::DatablockEntry> exploreDatablocks();
+
+    /// Read the timestamps of the datablocks. Blocks without them are left out.
+    /// Throws Error::PlcError if the PLC has them but refuses the request.
+    std::map<uint32_t, proto::BlockRevision> readRevisions(const std::vector<proto::DatablockEntry>& blocks);
 
     /// One GetMultiVariables round-trip (at most _tagsPerReadMax addresses).
     proto::GetMultiVariablesResponse readValuesChunk(const std::vector<proto::ItemAddress>& addresses);
@@ -158,9 +180,13 @@ private:
     proto::GetVarSubstreamedResponse readAttribute(uint32_t object, uint32_t address);
     proto::SetVariableResponse setAttribute(uint32_t object, uint32_t address, const std::vector<uint8_t>& value);
 
-    std::vector<uint8_t> receive(int timeoutMs);
-        /// Receives a single response or notification. A negative timeout
-        /// uses the normal socket timeout for a pending request.
+    /// Receives one message. Returns nothing if none is complete at `end`. For a
+    /// request, every part of the answer moves `end` to a new limit.
+    std::vector<uint8_t> receive(Socket::Clock::time_point& end, bool request);
+
+    /// waitNotification() pings when no packet has arrived for this many
+    /// connection timeouts: 30 s with the default of 5 s.
+    static constexpr int kIdleTimeouts = 6;
 
     struct Subscription
     {
@@ -176,6 +202,7 @@ private:
     std::map<uint32_t, Subscription> _subscriptions;
     std::deque<std::vector<uint8_t>> _pending;
     size_t _queuedBytes = 0;
+    Socket::Clock::time_point _heard; ///< when the last packet arrived
     Socket _sock;
     std::unique_ptr<Cotp> _cotp;
     std::unique_ptr<TlsChannel> _tls;
@@ -189,7 +216,25 @@ private:
     uint32_t _integrityIdSet = 0;  // counter for Set-family requests
     uint32_t _tagsPerReadMax = 20;  // PLC limit, refreshed from SystemLimits
     uint32_t _tagsPerWriteMax = 20; // PLC limit, refreshed from SystemLimits
+    bool _timestamps = false; // the PLC has sent timestamps of datablocks
     std::vector<uint8_t> _omsSecret; // rolled key state for repeated new-method legitimation
 };
+
+/// Chooses the login method from the device text, e.g.
+/// "1;6ES7 513-1AL02-0AB0;V3.1". Returns true for the new method. Sets `parsed`
+/// to false if the text has another form. Throws Error::Unsupported if the
+/// firmware is too old.
+bool selectNewLegitimation(const std::string& versionStr, bool& parsed);
+
+/// The answer to the challenge of the legacy login: sha1(password) XOR
+/// challenge. Throws Error::AccessDenied if the lengths differ.
+std::vector<uint8_t> legacyLogin(const std::string& password, const std::vector<uint8_t>& challenge);
+
+/// The answer to the challenge of the new login: the credentials, encrypted
+/// with a key made from `secret`. The key replaces `secret`, so that each login
+/// has a key of its own. Throws Error::AccessDenied if the challenge is too
+/// short.
+std::vector<uint8_t> newLogin(const std::string& password, const std::string& username,
+                              const std::vector<uint8_t>& challenge, std::vector<uint8_t>& secret);
 
 } // namespace s7cp::transport

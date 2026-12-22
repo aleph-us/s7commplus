@@ -3,6 +3,7 @@
 
 #include "s7cp/Errors.h"
 
+#include <algorithm>
 #include <cstring>
 #include <cerrno>
 
@@ -18,7 +19,6 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -37,10 +37,33 @@ struct WsaInit {
 void ensureWsa() { static WsaInit init; }
 void closeHandle(uintptr_t fd) { closesocket(static_cast<SOCKET>(fd)); }
 int lastErr() { return WSAGetLastError(); }
+constexpr short kReadable = POLLRDNORM;
+constexpr short kWritable = POLLWRNORM;
 #else
 void ensureWsa() {}
 void closeHandle(int fd) { ::close(fd); }
 int lastErr() { return errno; }
+constexpr short kReadable = POLLIN;
+constexpr short kWritable = POLLOUT;
+#endif
+
+// A child process must not inherit the socket. It would keep the connection
+// open after close(), and a PLC allows only a few.
+#ifdef _WIN32
+uintptr_t openSocket(const addrinfo& ai) {
+    return ::WSASocketW(ai.ai_family, ai.ai_socktype, ai.ai_protocol, nullptr, 0,
+                        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+#elif defined(SOCK_CLOEXEC)
+int openSocket(const addrinfo& ai) {
+    return ::socket(ai.ai_family, ai.ai_socktype | SOCK_CLOEXEC, ai.ai_protocol);
+}
+#else
+int openSocket(const addrinfo& ai) {
+    const int fd = ::socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+    if (fd >= 0) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
 #endif
 
 // Non-blocking connect with a timeout so a dead/unreachable PLC fails fast
@@ -56,13 +79,17 @@ bool connectWithTimeout(uintptr_t fd, const sockaddr* addr, size_t addrlen, int 
     if (pending) {
         // Winsock fd_set holds SOCKET values directly; never cast the handle
         // to int (it is a 64-bit value on Win64). The nfds argument is ignored.
-        fd_set wset;
+        // Winsock reports a refused connection only in the exception set.
+        fd_set wset, eset;
         FD_ZERO(&wset);
+        FD_ZERO(&eset);
         FD_SET(s, &wset);
+        FD_SET(s, &eset);
         timeval tv{};
         tv.tv_sec = timeoutMs / 1000;
         tv.tv_usec = (timeoutMs % 1000) * 1000;
-        if (::select(0, nullptr, &wset, nullptr, &tv) <= 0) return false; // timeout/error
+        if (::select(0, nullptr, &wset, &eset, &tv) <= 0) return false; // timeout/error
+        if (FD_ISSET(s, &eset)) return false;
         int soErr = 0;
         int len = sizeof(soErr);
         ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &len);
@@ -80,6 +107,8 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
     bool pending = (rc != 0) && (errno == EINPROGRESS);
     if (rc != 0 && !pending) return false;
     if (pending) {
+        using namespace std::chrono;
+        const auto end = steady_clock::now() + milliseconds(timeoutMs);
         // poll(), not select(): FD_SET on an fd >= FD_SETSIZE (easily reached
         // in a host process with many descriptors) is a buffer overflow.
         pollfd pfd{};
@@ -87,7 +116,8 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
         pfd.events = POLLOUT;
         int rv;
         do {
-            rv = ::poll(&pfd, 1, timeoutMs);
+            const auto left = std::max<int64_t>(0, ceil<milliseconds>(end - steady_clock::now()).count());
+            rv = ::poll(&pfd, 1, static_cast<int>(left));
         } while (rv < 0 && errno == EINTR);
         if (rv <= 0) return false; // timeout or error
         int soErr = 0;
@@ -105,31 +135,33 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
 Socket::~Socket() { if (!_stopping) close(); }
 
 
-int Socket::readTimeout() const
+bool Socket::readable(Clock::time_point end) const
 {
-	using namespace std::chrono;
-	if (_deadline == steady_clock::time_point{}) return _readTimeoutMs;
-	const auto left = ceil<milliseconds>(_deadline - steady_clock::now()).count();
-	if (left <= 0) throw S7cpException(Error::Timeout, "Connection deadline expired");
-	return static_cast<int>(left);
+	return waitFor(kReadable, end);
 }
 
 
-bool Socket::readable(int timeoutMs) const
+bool Socket::waitFor(short events, Clock::time_point end) const
 {
+	using namespace std::chrono;
 	for (;;)
 	{
 		if (_stopping && *_stopping) throw S7cpException(Error::TcpReceiveFailed, "server stopped");
+		const auto left = std::max<int64_t>(0, ceil<milliseconds>(end - Clock::now()).count());
 #ifdef _WIN32
-		WSAPOLLFD descriptor{static_cast<SOCKET>(_fd), POLLRDNORM, 0};
-		const auto rc = WSAPoll(&descriptor, 1, timeoutMs);
+		// shutdown() on another thread need not end a wait on Winsock.
+		const int wait = static_cast<int>(_stopping ? std::min<int64_t>(left, 100) : left);
+		WSAPOLLFD descriptor{static_cast<SOCKET>(_fd), events, 0};
+		const auto rc = WSAPoll(&descriptor, 1, wait);
 #else
-		pollfd descriptor{_fd, POLLIN, 0};
-		const auto rc = ::poll(&descriptor, 1, timeoutMs);
+		const int wait = static_cast<int>(left);
+		pollfd descriptor{_fd, events, 0};
+		const auto rc = ::poll(&descriptor, 1, wait);
 		if (rc < 0 && errno == EINTR) continue;
 #endif
 		if (rc < 0) throw S7cpException(Error::TcpReceiveFailed, "socket wait failed");
-		return rc > 0;
+		if (rc > 0) return true;
+		if (Clock::now() >= end) return false;
 	}
 }
 
@@ -156,8 +188,9 @@ void Socket::connect(const std::string& host, uint16_t port, int connectTimeoutM
 
     Handle fd = kInvalid;
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
-        fd = static_cast<Handle>(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        fd = openSocket(*ai);
         if (fd == kInvalid) continue;
+        beginConnect(); // every address gets the full time
         if (connectWithTimeout(fd, ai->ai_addr, ai->ai_addrlen, connectTimeoutMs))
             break;
         closeHandle(fd);
@@ -180,12 +213,14 @@ void Socket::connect(const std::string& host, uint16_t port, int connectTimeoutM
 #endif
 
     _fd = fd;
-    setReadTimeout(_readTimeoutMs);
 }
 
 void Socket::sendAll(const uint8_t* data, size_t len) {
+    const auto end = limit();
     size_t sent = 0;
     while (sent < len) {
+        if (!waitFor(kWritable, end))
+            throw S7cpException(Error::Timeout, "send timed out");
 #ifdef _WIN32
         int n = ::send(static_cast<SOCKET>(_fd), reinterpret_cast<const char*>(data + sent),
                        static_cast<int>(len - sent), 0);
@@ -195,7 +230,9 @@ void Socket::sendAll(const uint8_t* data, size_t len) {
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
-        ssize_t n = ::send(_fd, data + sent, len - sent, MSG_NOSIGNAL);
+        // MSG_DONTWAIT: a blocking send waits until the whole buffer is queued.
+        ssize_t n = ::send(_fd, data + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN) && Clock::now() < end) continue;
 #endif
         if (n <= 0)
             throw S7cpException(Error::TcpSendFailed, "send failed (err " + std::to_string(lastErr()) + ")");
@@ -203,54 +240,22 @@ void Socket::sendAll(const uint8_t* data, size_t len) {
     }
 }
 
-void Socket::recvAll(uint8_t* buf, size_t len) {
-    const int timeout = readTimeout();
-#ifdef _WIN32
-    DWORD tv = static_cast<DWORD>(timeout);
-    ::setsockopt(static_cast<SOCKET>(_fd), SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&tv), sizeof(tv));
-#else
-    timeval tv{};
-    tv.tv_sec = timeout / 1000;
-    tv.tv_usec = (timeout % 1000) * 1000;
-    ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-
+void Socket::recvAll(uint8_t* buf, size_t len, Clock::time_point end) {
     size_t got = 0;
     while (got < len) {
+        if (!readable(end))
+            throw S7cpException(Error::Timeout, "recv timed out");
 #ifdef _WIN32
-        // Winsock shutdown(SD_BOTH) need not cancel a recv already blocked
-        // on another thread. Wait in short intervals on borrowed sockets.
-        if (_stopping) {
-            WSAPOLLFD descriptor{static_cast<SOCKET>(_fd), POLLRDNORM, 0};
-            int left = _readTimeoutMs;
-            for (;;) {
-                if (*_stopping || left <= 0)
-                    throw S7cpException(Error::TcpReceiveFailed, "server stopped or idle session");
-                const int rc = WSAPoll(&descriptor, 1, 100);
-                if (rc < 0) throw S7cpException(Error::TcpReceiveFailed, "WSAPoll failed");
-                if (rc > 0) break;
-                left -= 100;
-            }
-        }
         int n = ::recv(static_cast<SOCKET>(_fd), reinterpret_cast<char*>(buf + got),
                        static_cast<int>(len - got), 0);
 #else
         ssize_t n = ::recv(_fd, buf + got, len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
 #endif
         if (n == 0)
             throw S7cpException(Error::TcpReceiveFailed, "connection closed by peer");
         if (n < 0)
-        {
-            const int error = lastErr();
-#ifdef _WIN32
-            const bool expired = error == WSAETIMEDOUT || error == WSAEWOULDBLOCK;
-#else
-            const bool expired = error == EAGAIN || error == EWOULDBLOCK || error == ETIMEDOUT;
-#endif
-            throw S7cpException(expired ? Error::Timeout : Error::TcpReceiveFailed,
-                "recv failed (err " + std::to_string(error) + ")");
-        }
+            throw S7cpException(Error::TcpReceiveFailed, "recv failed (err " + std::to_string(lastErr()) + ")");
         got += static_cast<size_t>(n);
     }
 }

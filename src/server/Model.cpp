@@ -35,6 +35,7 @@ using core::ByteWriter;
 using core::vlq::encodeU32;
 
 constexpr uint64_t dtlInterface = 0x10ff4ad6dfd5774cULL;
+constexpr size_t maxElements = 131072; // of all arrays and scalars of a program
 
 void check(bool ok, const std::string& name)
 {
@@ -62,49 +63,61 @@ void object(ByteWriter& w, uint32_t rid, uint32_t classId)
 void describe(ByteWriter& out, const TypeInfoBlock& block)
 {
 	object(out, block.relationId, 2621);
-	ByteWriter descriptors;
-	ByteWriter names;
-	descriptors.u32(0);
+	// The length of a part has 16 bits, so a long list has several parts.
+	std::vector<ByteWriter> descriptors(1);
+	std::vector<ByteWriter> names(1);
+	descriptors.front().u32(0);
+	auto append = [](std::vector<ByteWriter>& parts, const ByteWriter& member)
+	{
+		if (parts.back().size() + member.size() > 65535) parts.emplace_back();
+		parts.back().bytes(member.data());
+	};
 	for (const auto& field: block.variables)
 	{
 		const auto& offset = field.offset;
-		little(descriptors, field.lid);
+		ByteWriter descriptor;
+		little(descriptor, field.lid);
 		// Nonzero declaration metadata, independent of the access-path CRC.
-		little(descriptors, field.lid + 0x10000);
-		descriptors.u8(field.softdatatype);
-		descriptors.u16(static_cast<uint16_t>(offset.kind << 12));
-		descriptors.u8(0);
-		descriptors.u32(0);
-		if (offset.kind != OffsetInfo::Std) descriptors.u64(0);
+		little(descriptor, field.lid + 0x10000);
+		descriptor.u8(field.softdatatype);
+		descriptor.u16(static_cast<uint16_t>(offset.kind << 12));
+		descriptor.u8(0);
+		descriptor.u32(0);
+		if (offset.kind != OffsetInfo::Std) descriptor.u64(0);
 		if (offset.is1Dim() || offset.isMDim())
 		{
-			little(descriptors, offset.arrayLowerBounds);
-			little(descriptors, offset.arrayElementCount);
+			little(descriptor, offset.arrayLowerBounds);
+			little(descriptor, offset.arrayElementCount);
 			if (offset.isMDim())
 			{
 				for (auto n: offset.mdimArrayLowerBounds)
-					little(descriptors, n);
+					little(descriptor, n);
 				for (auto n: offset.mdimArrayElementCount)
-					little(descriptors, n);
+					little(descriptor, n);
 			}
-			if (offset.hasRelation()) descriptors.u64(0);
+			if (offset.hasRelation()) descriptor.u64(0);
 		}
 		if (offset.hasRelation())
 		{
-			little(descriptors, offset.relationId);
-			descriptors.u64(0);
-			descriptors.u64(0);
+			little(descriptor, offset.relationId);
+			descriptor.u64(0);
+			descriptor.u64(0);
 		}
-		names.u8(static_cast<uint8_t>(field.name.size()));
-		names.str(field.name);
-		names.u8(0);
+		append(descriptors, descriptor);
+		ByteWriter name;
+		name.u8(static_cast<uint8_t>(field.name.size()));
+		name.str(field.name);
+		name.u8(0);
+		append(names, name);
 	}
-	auto list = [&](uint8_t code, const ByteWriter& data)
+	auto list = [&](uint8_t code, const std::vector<ByteWriter>& parts)
 	{
-		check(data.size() <= 65535, "type block too large");
 		out.u8(code);
-		out.u16(static_cast<uint16_t>(data.size()));
-		out.bytes(data.data());
+		for (const auto& part: parts)
+		{
+			out.u16(static_cast<uint16_t>(part.size()));
+			out.bytes(part.data());
+		}
 		out.u16(0);
 	};
 	list(elem::VartypeList, descriptors);
@@ -115,17 +128,17 @@ void describe(ByteWriter& out, const TypeInfoBlock& block)
 
 struct Schema
 {
-	std::vector<TypeInfoBlock> blocks;
+	TypeInfoBlocks blocks;
 	std::map<uint32_t, const Field*> fields;
 	uint32_t nextId = 2; // DB LID 1 returns the type-info RID
 	uint32_t nextRid = 0x92000001;
-	size_t remaining = 65536;
+	size_t remaining = maxElements;
 
-	uint32_t add(const Field& parent, int depth, size_t instances)
+	uint32_t add(const Field& parent, int depth, size_t instances, uint32_t rid)
 	{
 		check(depth < 16 && !parent.members.empty(), parent.name);
 		TypeInfoBlock block;
-		block.relationId = nextRid++;
+		block.relationId = rid;
 		std::set<std::string> names;
 		for (const auto& f: parent.members)
 		{
@@ -157,7 +170,7 @@ struct Schema
 			if (!f.members.empty())
 			{
 				check(!type, f.name);
-				oi.relationId = add(f, depth + 1, instances * count);
+				oi.relationId = add(f, depth + 1, instances * count, nextRid++);
 				oi.kind = !rank ? OffsetInfo::Struct : rank == 1 ? OffsetInfo::Struct1Dim : OffsetInfo::StructMDim;
 				type = softdt::Struct;
 			}
@@ -176,8 +189,8 @@ struct Schema
 			}
 			block.variables.push_back({f.name, nextId++, type, oi});
 		}
-		blocks.push_back(std::move(block));
-		return blocks.back().relationId;
+		blocks.emplace(rid, std::move(block));
+		return rid;
 	}
 };
 
@@ -247,45 +260,55 @@ Model::Model(const std::vector<Field>& dbs, uint16_t limit)
 	Schema schema;
 	ByteWriter dbList;
 	ByteWriter typeList;
-	uint32_t area = 0x8a0e0000;
+	uint32_t nextArea = 0x8a0e0000;
 	std::set<std::string> names;
 	for (const auto& db: dbs)
 	{
-		check(!db.name.empty() && db.name.size() <= 255 && db.name.find_first_of(".[]") == std::string::npos &&
+		check(!db.name.empty() && db.name.size() <= 255 && db.name.find_first_of("[]") == std::string::npos &&
 				  names.insert(db.name).second,
 			db.name);
-		++area;
-		object(dbList, area, ids::DB_Class_Rid);
-		dbList.u8(elem::Attribute);
-		encodeU32(dbList, ids::ObjectVariableTypeName);
-		dbList.u8(0);
-		dbList.u8(dtype::WString);
-		encodeU32(dbList, static_cast<uint32_t>(db.name.size()));
-		dbList.str(db.name);
-		dbList.u8(elem::TerminatingObject);
-
+		// Bit memory has fixed numbers. Clients do not look for it in the block list.
+		const bool memory = db.name == "MArea";
+		const uint32_t area = memory ? ids::NativeObjectsTheMAreaRid : ++nextArea;
+		const uint32_t subArea = memory ? ids::ControllerArea_ValueActual : ids::DB_ValueActual;
 		schema.blocks.clear();
-		auto rid = schema.add(db, 0, 1);
-		ByteWriter modified;
-		encodeScalar(modified, dtype::ULInt, revision, 0);
-		cells.emplace(Address{area, ids::BlockInterfaceModified}, Cell{0, 0, false, modified.data()});
-		ByteWriter loaded;
-		encodeScalar(loaded, dtype::Timestamp, revision, 0);
-		cells.emplace(Address{area, ids::BlockLastLoaded}, Cell{0, 0, false, loaded.data()});
-		ByteWriter ref;
-		ValueRID(rid).serialize(ref);
-		cells.emplace(Address{area, ids::DB_ValueActual, 1}, Cell{0, 0, false, ref.data()});
-		for (const auto& block: schema.blocks)
+		const auto rid = schema.add(db, 0, 1, memory ? ids::MAreaTypeInfoRid : schema.nextRid++);
+		if (!memory)
+		{
+			object(dbList, area, ids::DB_Class_Rid);
+			dbList.u8(elem::Attribute);
+			encodeU32(dbList, ids::ObjectVariableTypeName);
+			dbList.u8(0);
+			dbList.u8(dtype::WString);
+			encodeU32(dbList, static_cast<uint32_t>(db.name.size()));
+			dbList.str(db.name);
+			dbList.u8(elem::TerminatingObject);
+			ByteWriter ref;
+			ValueRID(rid).serialize(ref);
+			cells.emplace(Address{area, ids::DB_ValueActual, 1}, Cell{0, 0, false, ref.data()});
+		}
+		if (!memory && db.timestamps)
+		{
+			ByteWriter modified;
+			encodeScalar(modified, dtype::ULInt, revision, 0);
+			cells.emplace(Address{area, ids::BlockInterfaceModified}, Cell{0, 0, false, modified.data()});
+			ByteWriter loaded;
+			encodeScalar(loaded, dtype::Timestamp, revision, 0);
+			cells.emplace(Address{area, ids::BlockLastLoaded}, Cell{0, 0, false, loaded.data()});
+		}
+		for (const auto& [id, block]: schema.blocks)
 			describe(typeList, block);
-		for (const auto& leaf: expandSymbols(schema.blocks, rid))
+		for (const auto& leaf: expandSymbols(schema.blocks, rid, maxElements))
 		{
 			// A scalar array path ends in the element index, after the field LID.
 			const auto fieldId = leaf.lids.size() - (leaf.name.back() == ']' ? 2 : 1);
 			const auto& f = *schema.fields.at(leaf.lids.at(fieldId));
-			Address path{area, ids::DB_ValueActual};
+			Address path{area, subArea};
 			path.insert(path.end(), leaf.lids.begin(), leaf.lids.end());
 			auto [it, inserted] = cells.emplace(path, Cell{leaf.softdatatype, f.capacity, f.writable, {}});
-			check(inserted && symbols.emplace(db.name + leaf.name, &it->second).second, leaf.name);
+			check(inserted, leaf.name);
+			// Block names can contain dots, so two tags can have the same name. This keeps the first.
+			symbols.emplace(db.name + leaf.name, &it->second);
 			s7cp::Value initial;
 			if (leaf.softdatatype == softdt::DTL) initial.type = ValueType::DTL;
 			if (leaf.softdatatype == softdt::DateAndTime)
@@ -334,6 +357,12 @@ Cell& Model::find(const std::string& name)
 	auto it = symbols.find(name);
 	if (it == symbols.end()) throw S7cpException(Error::Unsupported, "unknown simulator tag: " + name);
 	return *it->second;
+}
+
+
+uint64_t Model::refusal(Server::Query query) const
+{
+	return inspect ? inspect(query) : 0;
 }
 
 

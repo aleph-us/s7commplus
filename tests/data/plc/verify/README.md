@@ -28,7 +28,7 @@ s7cp-cli browse <plc-ip>            # must list DB_NestedTest.* leaf symbols,
 s7cp-cli read <plc-ip> DB_NestedTest.counter        # expect 1234
 s7cp-cli read <plc-ip> DB_NestedTest.stamp          # expect 1784550896789000000 ns
 s7cp-cli read <plc-ip> DB_NestedTest.stamp.YEAR     # expect 2026 when the CPU exposes DTL members
-s7cp-cli read <plc-ip> DB_NestedTest.geo.depth.b    # expect 0xCAFE
+s7cp-cli read <plc-ip> DB_NestedTest.geo.depth.b    # expect 51966
 s7cp-cli read <plc-ip> "DB_NestedTest.arr_md[11,22]" # expect 6
 ```
 

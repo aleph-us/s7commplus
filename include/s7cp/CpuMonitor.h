@@ -98,6 +98,9 @@ public:
 		/// Releases the PLC session on a best-effort basis and closes the
 		/// connection.
 
+	void setTimeout(int timeoutMs);
+		/// Sets the timeout for the requests from now on, in milliseconds.
+
 	CpuInfo cpuInfo() const;
 		/// Returns the session identity and queries the station name.
 		/// Unavailable fields are empty.

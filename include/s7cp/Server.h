@@ -55,6 +55,10 @@ struct Field
 
 	std::vector<Field> members;
 		/// Nested fields of a block or structure.
+
+	bool timestamps = true;
+		/// Whether a data block has the timestamps that show a client a
+		/// changed program. Ignored for a field.
 };
 
 
@@ -66,7 +70,8 @@ class S7CP_API Server
 public:
 	explicit Server(const std::vector<Field>& databases, uint16_t batchLimit = 32);
 		/// Creates the simulated blocks and sets the maximum number of items
-		/// per batch.
+		/// per batch. A block with the name MArea is served as bit memory, not
+		/// as a data block.
 
 	~Server();
 		/// Destroys the simulator. All calls to serve() must have finished.
@@ -106,7 +111,8 @@ public:
 			/// Identity presented to monitoring clients.
 
 		uint32_t protection = 1;
-			/// Effective protection level reported to clients.
+			/// Effective protection level reported to clients. With 0, the
+			/// simulator refuses to report it.
 
 		std::function<bool()> running;
 			/// Returns true when the CPU is in RUN.
@@ -144,6 +150,34 @@ public:
 	void set(const std::string& name, const Value& value);
 		/// Sets a simulated value, including a value that is read-only to
 		/// clients.
+
+	void load(const std::vector<Field>& databases);
+		/// Replaces the program, as a download does. All values and bindings of
+		/// the old one are lost. Subscriptions keep its tags.
+
+	enum class Query
+		/// Requests of a client that the host can refuse.
+	{
+		Blocks,
+			/// Asks for the list of the data blocks.
+
+		Types,
+			/// Asks for the type information of the program.
+
+		Read,
+			/// Reads values.
+
+		Subscribe
+			/// Creates a subscription. A refused one still sends changes.
+	};
+
+	using Check = std::function<uint64_t(Query)>;
+		/// Returns the status for the answer to a request. The simulator serves
+		/// the request only if the status is 0. The callback may call the server
+		/// and must be safe to call concurrently.
+
+	void bindCheck(Check check);
+		/// Installs the callback for these requests before serving clients.
 
 private:
 	struct Impl;
