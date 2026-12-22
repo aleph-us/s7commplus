@@ -6,6 +6,8 @@
 //   s7cp-cli connect <host> [port]     Check TLS and establish a session.
 
 #include <cstdio>
+#include <charconv>
+#include <string_view>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -142,18 +144,33 @@ int cmdWrite(int argc, char** argv) {
     }
     std::string host = argv[0];
     std::string symbol = argv[1];
-    // Carry integer, float and string interpretations; write() picks the one
-    // matching the tag's datatype.
-    s7cp::Value v;
-    v.i = std::atoll(argv[2]);
-    v.d = std::atof(argv[2]);
-    v.s = argv[2];
     uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::atoi(argv[3])) : 102;
 
     s7cp::Client client;
     try {
         client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
-        client.write(symbol, v);
+		s7cp::Value v;
+		using Type = s7cp::ValueType;
+		v.type = client.valueType(symbol);
+		const std::string_view text(argv[2]);
+		auto parse = [&](auto& dest)
+		{
+			const auto end = text.data() + text.size();
+			const auto result = std::from_chars(text.data(), end, dest);
+			if (result.ec != std::errc{} || result.ptr != end)
+				throw s7cp::S7cpException(s7cp::Error::Unsupported, "Invalid value for " + symbol);
+		};
+		if (v.type == Type::String) v.s = text;
+		else if (v.type == Type::Bool && (text == "true" || text == "false")) v.i = text == "true";
+		else if (v.type == Type::Float || v.type == Type::Double) parse(v.d);
+		else if (v.type == Type::UInt64)
+		{
+			uint64_t n;
+			parse(n);
+			v.i = static_cast<int64_t>(n);
+		}
+		else parse(v.i);
+		client.write(symbol, v);
         std::printf("%s written\n", symbol.c_str());
         client.disconnect();
         return 0;

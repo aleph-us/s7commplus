@@ -41,9 +41,12 @@ void Transport::verifyResponse(const char* what, uint16_t requestSeq,
     // A sequence-number mismatch means the session is out of sync (hard
     // error); an integrity mismatch is logged but tolerated.
     if (responseSeq != requestSeq)
+    {
+        abortSession();
         throw S7cpException(Error::ProtocolError,
             std::string(what) + ": response sequence number " + std::to_string(responseSeq) +
             " does not match request " + std::to_string(requestSeq));
+    }
     if (checkIntegrity) {
         uint32_t expected = static_cast<uint32_t>(requestSeq) + requestIntegrityId;
         if (responseIntegrityId != expected)
@@ -116,11 +119,16 @@ bool selectNewLegitimation(const std::string& versionStr, bool& parsed) {
 } // namespace
 
 void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
-                        const std::string& password, const std::string& username, const std::string& certificateSha256) {
+                        const std::string& password, const std::string& username, const std::string& certificateSha256)
+try
+{
     // Make reconnect safe: tear down any previous session state first.
     if (isConnected() || _tls)
         close();
+    if (timeoutMs < 1 || (password.empty() && !username.empty()))
+        throw S7cpException(Error::Unsupported, "Expected a positive timeout and a password for a named user");
     _sock.setReadTimeout(timeoutMs);
+    _sock.beginConnect();
     _sock.connect(host, port, timeoutMs);
     TRACE("TCP connected to %s:%u", host.c_str(), port);
 
@@ -252,9 +260,15 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
     // Step 8: learn the PLC's per-request tag limits (CommRessources.ReadMax);
     // read/write requests are chunked against them.
     readSystemLimits();
+    _sock.endConnect();
+}
+catch (...)
+{
+    abortSession();
+    throw;
 }
 
-void Transport::readSystemLimits() noexcept {
+void Transport::readSystemLimits() {
     try {
         proto::ItemAddress readMax;
         readMax.accessArea = proto::ids::ObjectRoot;
@@ -277,7 +291,8 @@ void Transport::readSystemLimits() noexcept {
         pick(1, _tagsPerReadMax);
         pick(2, _tagsPerWriteMax);
         TRACE("system limits: %u tags/read, %u tags/write", _tagsPerReadMax, _tagsPerWriteMax);
-    } catch (...) {
+    } catch (const S7cpException& e) {
+        if (!isConnected() || e.error() != Error::PlcError) throw;
         TRACE("SystemLimits read failed; keeping defaults (%u/%u)",
               _tagsPerReadMax, _tagsPerWriteMax);
     }
@@ -306,6 +321,10 @@ void Transport::deleteSession() noexcept {
 
 void Transport::close() noexcept {
     deleteSession();
+    abortSession();
+}
+
+void Transport::abortSession() noexcept {
     _tls.reset();
     _cotp.reset();
     _sock.close();
@@ -668,14 +687,20 @@ void Transport::sendPlainPdu(uint8_t protocolVersion, const std::vector<uint8_t>
 
 std::vector<uint8_t> Transport::recvPlainPdu() {
     std::vector<uint8_t> pdu;
+    size_t remaining = 1024 * 1024;
     for (;;) {
         std::vector<uint8_t> tpdu = _cotp->recvTpdu();
+        if (tpdu.size() > remaining)
+            throw S7cpException(Error::ProtocolError, "Initial response exceeds 1 MiB");
+        remaining -= tpdu.size();
         if (_reasm.feed(tpdu.data(), tpdu.size(), pdu))
             return pdu;
     }
 }
 
-void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload) {
+void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload)
+try
+{
     if (!_tls) throw S7cpException(Error::NotConnected, "TLS not active");
     // Send each S7comm+ chunk as its own TLS record / COTP TPDU (one SSL_write
     // per chunk). A single write of the whole stream would coalesce all TLS
@@ -683,6 +708,11 @@ void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& pay
     for (const auto& chunk :
          frame::serializeChunks(static_cast<frame::Version>(protocolVersion), payload, _maxChunk))
         _tls->send(chunk);
+}
+catch (...)
+{
+    abortSession();
+    throw;
 }
 
 uint32_t Transport::subscribe(std::vector<VarInfo> tags, uint16_t cycleMs)
@@ -694,7 +724,11 @@ uint32_t Transport::subscribe(std::vector<VarInfo> tags, uint16_t cycleMs)
 	sendPdu(2, proto::createSubscription(seq, _sessionId, _container, ++_integrityIdSet,
 		_nextRelation++, tags, cycleMs));
 	const auto response = proto::parseCreateObjectResponse(recvPdu());
-	if (response.sequenceNumber != seq) throw S7cpException(Error::SessionError, "Wrong subscription response");
+	if (response.sequenceNumber != seq)
+	{
+		abortSession();
+		throw S7cpException(Error::SessionError, "Wrong subscription response");
+	}
 	if (response.returnValue || !response.sessionId())
 		throw S7cpException(Error::PlcError, "Subscription rejected by PLC (" + std::to_string(response.returnValue) + ")");
 	const auto id = response.objectIds.front();
@@ -784,10 +818,16 @@ bool Transport::waitNotification(Notification& result, int timeoutMs)
 
 
 std::vector<uint8_t> Transport::recvPdu()
+try
 {
+	using namespace std::chrono;
+	const auto end = steady_clock::now() + milliseconds(_sock.readTimeout());
 	for (;;)
 	{
-		auto pdu = receive(-1);
+		const auto left = ceil<milliseconds>(end - steady_clock::now()).count();
+		if (left <= 0) throw S7cpException(Error::Timeout, "Response timeout");
+		auto pdu = receive(static_cast<int>(left));
+		if (pdu.empty()) throw S7cpException(Error::Timeout, "Response timeout");
 		if (pdu.size() < 2 || pdu[1] != proto::opcode::Notification) return pdu;
 		if (_pending.size() >= 256 || _queuedBytes + pdu.size() > 8 * 1024 * 1024)
 			throw S7cpException(Error::SessionError, "Notification queue full. Reconnect and resubscribe.");
@@ -795,9 +835,15 @@ std::vector<uint8_t> Transport::recvPdu()
 		_pending.push_back(std::move(pdu));
 	}
 }
+catch (...)
+{
+    abortSession();
+    throw;
+}
 
 
 std::vector<uint8_t> Transport::receive(int timeoutMs)
+try
 {
     using namespace std::chrono;
     const auto end = steady_clock::now() + milliseconds(timeoutMs);
@@ -850,6 +896,11 @@ std::vector<uint8_t> Transport::receive(int timeoutMs)
         std::vector<uint8_t> plain = _tls->recv();
         _rxBuf.insert(_rxBuf.end(), plain.begin(), plain.end());
     }
+}
+catch (...)
+{
+    abortSession();
+    throw;
 }
 
 } // namespace s7cp::transport

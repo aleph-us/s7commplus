@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -28,6 +29,9 @@ public:
     bool isConnected() const noexcept { return _fd != kInvalid; }
 
     void setReadTimeout(int ms) { _readTimeoutMs = ms; }
+    int readTimeout() const;
+    void beginConnect() { _deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(_readTimeoutMs); }
+    void endConnect() { _deadline = {}; }
     bool readable(int timeoutMs) const;
         /// Waits for incoming transport data or a disconnect.
 
@@ -47,6 +51,7 @@ private:
 #endif
     Handle _fd = kInvalid;
     const std::atomic<bool>* _stopping = nullptr; // non-null for a borrowed server socket
+    std::chrono::steady_clock::time_point _deadline;
     int _readTimeoutMs = 5000;
 };
 

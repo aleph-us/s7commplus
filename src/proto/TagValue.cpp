@@ -17,9 +17,48 @@
 #include "proto/Value.h"
 #include "s7cp/Errors.h"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 
 namespace s7cp::tag {
+
+
+ValueType valueType(uint32_t sdt)
+{
+	if (isStringSdt(sdt)) return ValueType::String;
+	if (sdt == proto::softdt::DTL) return ValueType::DTL;
+	if (sdt == proto::softdt::DateAndTime) return ValueType::DateAndTime;
+	proto::DecodedValue scalar;
+	scalar.datatype = proto::softDatatypeToDatatype(sdt);
+	if (!scalar.datatype) return ValueType::Null;
+	return toPublicValue(scalar).type;
+}
+
+
+void validateWrite(const Value& value, uint32_t sdt)
+{
+	if (value.type == ValueType::Null || value.type != valueType(sdt))
+		throw S7cpException(Error::Unsupported, "Value type does not match the PLC symbol");
+	auto check = [&](bool valid)
+	{
+		if (!valid) throw S7cpException(Error::Unsupported, "Value outside the PLC type range");
+	};
+	const auto n = value.i;
+	switch (value.type)
+	{
+	case ValueType::Bool: check(n == 0 || n == 1); break;
+	case ValueType::Int8: check(INT8_MIN <= n && n <= INT8_MAX); break;
+	case ValueType::UInt8: check(0 <= n && n <= UINT8_MAX); break;
+	case ValueType::Int16: check(INT16_MIN <= n && n <= INT16_MAX); break;
+	case ValueType::UInt16: check(0 <= n && n <= UINT16_MAX); break;
+	case ValueType::Int32: check(INT32_MIN <= n && n <= INT32_MAX); break;
+	case ValueType::UInt32: check(0 <= n && n <= UINT32_MAX); break;
+	case ValueType::Float: check(std::abs(value.d) <= std::numeric_limits<float>::max()); break;
+	case ValueType::Double: check(std::isfinite(value.d)); break;
+	default: break;
+	}
+}
 
 
 // String / WString datablock values come back not as a WString scalar but as
@@ -166,6 +205,8 @@ Value toPublicValue(const proto::DecodedValue& dv)
 	}
 	switch (dv.datatype)
 	{
+	case proto::dtype::Null:
+		throw S7cpException(Error::PlcError, "PLC returned a null item");
 	case proto::dtype::Bool:
 		v.type = ValueType::Bool;
 		v.i = dv.i;
@@ -245,9 +286,7 @@ Value toPublicValue(const proto::DecodedValue& dv)
 		}
 		break;
 	default:
-		v.type = ValueType::UInt64;
-		v.i = dv.i;
-		break;
+		throw S7cpException(Error::Unsupported, "Unsupported PLC item type");
 	}
 	return v;
 }

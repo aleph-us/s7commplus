@@ -139,7 +139,9 @@ private:
 
     /// Read the PLC's per-request tag limits (SystemLimits LID 1000/1001) after
     /// session setup; keeps the conservative defaults when the read fails.
-    void readSystemLimits() noexcept;
+    void readSystemLimits();
+    void abortSession() noexcept;
+        /// Drops an invalid stream without waiting for DeleteObject.
 
     /// One GetMultiVariables round-trip (at most _tagsPerReadMax addresses).
     proto::GetMultiVariablesResponse readValuesChunk(const std::vector<proto::ItemAddress>& addresses);

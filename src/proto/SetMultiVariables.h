@@ -24,6 +24,7 @@ struct WriteItem {
         uint32_t accessArea = 0;
         uint32_t accessSubArea = 0;
         std::vector<uint32_t> lid;
+        uint32_t symbolCrc = 0;
     } address;
     std::vector<uint8_t> value;
 };

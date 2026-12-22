@@ -12,6 +12,9 @@
 #include "proto/ObjectModel.h"
 #include "proto/SystemEvent.h"
 #include "proto/Value.h"
+#include "proto/TagValue.h"
+#include "proto/Constants.h"
+#include "proto/TypeInfo.h"
 
 using namespace s7cp;
 using namespace s7cp::core;
@@ -236,4 +239,34 @@ TEST_CASE(softdatatype_write_mapping_extensions) {
     CHECK_EQ(proto::softDatatypeToDatatype(proto::softdt::LDT), proto::dtype::Timestamp);
     CHECK_EQ(proto::softDatatypeToDatatype(proto::softdt::String), uint8_t(0));
     CHECK_EQ(proto::softDatatypeToDatatype(proto::softdt::WString), uint8_t(0));
+}
+
+
+TEST_CASE(symbolic_writes_require_typed_values_in_range)
+{
+	Value value;
+	value.type = ValueType::UInt8;
+	value.i = 255;
+	tag::validateWrite(value, proto::softdt::USInt);
+	value.i = 300;
+	CHECK(throwsS7cp([&] { tag::validateWrite(value, proto::softdt::USInt); }));
+	value.i = 1;
+	CHECK(throwsS7cp([&] { tag::validateWrite(value, proto::softdt::Bool); }));
+	value.type = ValueType::Bool;
+	tag::validateWrite(value, proto::softdt::Bool);
+	CHECK(throwsS7cp([] { tag::toPublicValue(proto::DecodedValue{}); }));
+}
+
+
+TEST_CASE(browse_rejects_refused_explore_and_oversize_arrays)
+{
+	CHECK(throwsS7cp([] { proto::parseTypeInfoContainer({2, proto::opcode::Response, 0, 0,
+		static_cast<uint8_t>(proto::func::Explore >> 8), static_cast<uint8_t>(proto::func::Explore),
+		0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0}); }));
+	proto::TypeInfoBlock block;
+	block.relationId = 1;
+	auto& var = block.variables.emplace_back();
+	var.offset.kind = proto::OffsetInfo::Array1Dim;
+	var.offset.arrayElementCount = 1000000;
+	CHECK(throwsS7cp([&] { proto::expandSymbols({block}, 1); }));
 }

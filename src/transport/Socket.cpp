@@ -105,6 +105,16 @@ bool connectWithTimeout(int s, const sockaddr* addr, size_t addrlen, int timeout
 Socket::~Socket() { if (!_stopping) close(); }
 
 
+int Socket::readTimeout() const
+{
+	using namespace std::chrono;
+	if (_deadline == steady_clock::time_point{}) return _readTimeoutMs;
+	const auto left = ceil<milliseconds>(_deadline - steady_clock::now()).count();
+	if (left <= 0) throw S7cpException(Error::Timeout, "Connection deadline expired");
+	return static_cast<int>(left);
+}
+
+
 bool Socket::readable(int timeoutMs) const
 {
 	for (;;)
@@ -124,6 +134,7 @@ bool Socket::readable(int timeoutMs) const
 }
 
 void Socket::close() noexcept {
+    endConnect();
     if (_fd != kInvalid) {
         closeHandle(_fd);
         _fd = kInvalid;
@@ -193,15 +204,15 @@ void Socket::sendAll(const uint8_t* data, size_t len) {
 }
 
 void Socket::recvAll(uint8_t* buf, size_t len) {
-    // Apply the read timeout on the socket.
+    const int timeout = readTimeout();
 #ifdef _WIN32
-    DWORD tv = static_cast<DWORD>(_readTimeoutMs);
+    DWORD tv = static_cast<DWORD>(timeout);
     ::setsockopt(static_cast<SOCKET>(_fd), SOL_SOCKET, SO_RCVTIMEO,
                  reinterpret_cast<const char*>(&tv), sizeof(tv));
 #else
     timeval tv{};
-    tv.tv_sec = _readTimeoutMs / 1000;
-    tv.tv_usec = (_readTimeoutMs % 1000) * 1000;
+    tv.tv_sec = timeout / 1000;
+    tv.tv_usec = (timeout % 1000) * 1000;
     ::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 
@@ -230,7 +241,16 @@ void Socket::recvAll(uint8_t* buf, size_t len) {
         if (n == 0)
             throw S7cpException(Error::TcpReceiveFailed, "connection closed by peer");
         if (n < 0)
-            throw S7cpException(Error::TcpReceiveFailed, "recv failed/timeout (err " + std::to_string(lastErr()) + ")");
+        {
+            const int error = lastErr();
+#ifdef _WIN32
+            const bool expired = error == WSAETIMEDOUT || error == WSAEWOULDBLOCK;
+#else
+            const bool expired = error == EAGAIN || error == EWOULDBLOCK || error == ETIMEDOUT;
+#endif
+            throw S7cpException(expired ? Error::Timeout : Error::TcpReceiveFailed,
+                "recv failed (err " + std::to_string(error) + ")");
+        }
         got += static_cast<size_t>(n);
     }
 }

@@ -36,13 +36,6 @@ namespace s7cp {
 namespace {
 
 
-bool traceOn()
-{
-	static bool on = std::getenv("S7CP_TRACE") != nullptr;
-	return on;
-}
-
-
 CpuInfo identity(transport::Transport& session)
 {
 	CpuInfo info;
@@ -216,6 +209,7 @@ std::vector<uint8_t> Client::debugFetchTypeInfoContainer()
 
 std::vector<VarInfo> Client::browse()
 {
+	_impl->addressBookValid = false;
 	auto dbs = _impl->transport.listDatablocks();
 	auto blocks = _impl->transport.browseTypeInfo();
 
@@ -224,11 +218,14 @@ std::vector<VarInfo> Client::browse()
 	{
 		for (auto& ev: proto::expandSymbols(blocks, typeInfoRid))
 		{
+			if (out.size() >= 100000)
+				throw S7cpException(Error::Unsupported, "Browse exceeds 100000 symbols");
 			VarInfo vi;
 			vi.symbol = name + ev.name;
 			vi.relationId = accessArea;
 			vi.accessSubArea = subArea;
 			vi.lids = std::move(ev.lids);
+			vi.symbolCrc = ev.symbolCrc;
 			vi.softdataType = ev.softdatatype;
 			if (ev.softdatatype == proto::softdt::DTL) vi.type = ValueType::DTL;
 			if (ev.softdatatype == proto::softdt::DateAndTime) vi.type = ValueType::DateAndTime;
@@ -255,12 +252,9 @@ std::vector<VarInfo> Client::browse()
 	_impl->symbolIndex.reserve(out.size());
 	for (size_t i = 0; i < _impl->addressBook.size(); ++i)
 	{
-		// emplace keeps the first entry on a duplicate name (e.g. two blocks
-		// with the same name): later ones are unreachable by symbol, so at
-		// least make the shadowing visible.
-		if (!_impl->symbolIndex.emplace(_impl->addressBook[i].symbol, i).second && traceOn())
-			std::fprintf(stderr, "[s7cp] browse: duplicate symbol '%s' (first entry wins)\n",
-				_impl->addressBook[i].symbol.c_str());
+		const auto& symbol = _impl->addressBook[i].symbol;
+		if (!_impl->symbolIndex.emplace(symbol, i).second)
+			throw S7cpException(Error::ProtocolError, "Ambiguous PLC symbol: " + symbol);
 	}
 	_impl->addressBookValid = true;
 	return out;
@@ -413,6 +407,7 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 		adr.accessArea = found->relationId;
 		adr.accessSubArea = found->accessSubArea;
 		adr.lid = found->lids;
+		adr.symbolCrc = found->symbolCrc;
 		addresses.push_back(adr);
 		softTypes.push_back(found->softdataType);
 		positions.push_back(k);
@@ -459,6 +454,12 @@ uint32_t Client::softDatatype(const std::string& symbol)
 }
 
 
+ValueType Client::valueType(const std::string& symbol)
+{
+	return tag::valueType(softDatatype(symbol));
+}
+
+
 void Client::write(const std::string& symbol, const Value& value)
 {
 	write({{symbol, value}});
@@ -476,10 +477,12 @@ void Client::write(const std::vector<WriteRequest>& requests)
 		const VarInfo* found = _impl->findSymbol(symbol);
 		if (!found) throw S7cpException(Error::Unsupported, "write: unknown symbol '" + symbol + "'");
 
+		tag::validateWrite(value, found->softdataType);
 		proto::WriteItem item;
 		item.address.accessArea = found->relationId;
 		item.address.accessSubArea = found->accessSubArea;
 		item.address.lid = found->lids;
+		item.address.symbolCrc = found->symbolCrc;
 
 		core::ByteWriter vw;
 		if ((value.type == ValueType::DTL || value.type == ValueType::DateAndTime) &&
@@ -490,7 +493,7 @@ void Client::write(const std::vector<WriteRequest>& requests)
 			uint64_t stamp = 0;
 			if (found->softdataType == proto::softdt::DTL)
 			{
-				const auto response = _impl->transport.readValues({{0, found->relationId, found->accessSubArea, found->lids}});
+				const auto response = _impl->transport.readValues({{found->symbolCrc, found->relationId, found->accessSubArea, found->lids}});
 				const auto it = response.values.find(1);
 				if (it == response.values.end() || !it->second.packed ||
 					it->second.structId != proto::dtlTypeId || it->second.blob.size() != 12)
@@ -530,6 +533,7 @@ static void encodeStringWrite(
 	adr.accessArea = var.relationId;
 	adr.accessSubArea = var.accessSubArea;
 	adr.lid = var.lids;
+	adr.symbolCrc = var.symbolCrc;
 	proto::GetMultiVariablesResponse resp = transport.readValues({adr});
 	auto it = resp.values.find(1);
 	if (it == resp.values.end() || it->second.flags == 0 || it->second.elements.size() < 2)

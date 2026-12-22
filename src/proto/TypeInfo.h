@@ -55,8 +55,7 @@ struct OffsetInfo {
                kind == Array1Dim || kind == Struct1Dim;
     }
     bool isMDim() const {
-        // FbArray reports neither.
-        return kind == StructElemArrayMDim || kind == StructElemStructMDim ||
+        return kind == FbArray || kind == StructElemArrayMDim || kind == StructElemStructMDim ||
                kind == ArrayMDim || kind == StructMDim;
     }
 
@@ -72,6 +71,7 @@ struct TypeInfoVariable {
     uint32_t lid = 0;
     uint8_t softdatatype = 0;
     OffsetInfo offset;
+    uint32_t symbolCrc = 0;
 };
 
 struct TypeInfoBlock {
@@ -87,6 +87,7 @@ struct ExpandedVar {
     std::string name;           ///< symbol path below the block, e.g. ".motor.speed" or ".arr[3]"
     std::vector<uint32_t> lids; ///< LID access path within the block
     uint8_t softdatatype = 0;
+    uint32_t symbolCrc = 0;
 };
 
 /// Expand one block's variables into leaf symbols, recursing into structs, UDTs

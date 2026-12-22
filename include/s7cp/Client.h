@@ -99,6 +99,9 @@ public:
 	uint32_t softDatatype(const std::string& symbol);
 		/// Returns the Siemens data type identifier for the symbol.
 
+	ValueType valueType(const std::string& symbol);
+		/// Returns the payload type required by write().
+
 	void write(const std::string& symbol, const Value& value);
 		/// Writes a value to the named variable.
 

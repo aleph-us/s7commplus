@@ -113,6 +113,7 @@ std::vector<std::string> parseVarnameList(ByteReader& r) {
 
 struct VartypeElement {
     uint32_t lid = 0;
+    uint32_t symbolCrc = 0;
     uint8_t softdatatype = 0;
     OffsetInfo offset;
 };
@@ -126,7 +127,7 @@ std::vector<VartypeElement> parseVartypeList(ByteReader& r) {
         while (r.pos() < blockEnd) {
             VartypeElement e;
             e.lid = r.u32le();
-            r.u32le();                       // SymbolCrc
+            e.symbolCrc = r.u32le();
             e.softdatatype = r.u8();
             uint16_t attributeFlags = r.u16(); // big-endian
             int offsetInfoType = (attributeFlags & 0xf000) >> 12;
@@ -189,7 +190,7 @@ void walkObject(ByteReader& r, uint32_t relationId, std::vector<TypeInfoBlock>& 
         size_t n = std::min(types.size(), names.size());
         for (size_t i = 0; i < n; ++i)
             block.variables.push_back(
-                {names[i], types[i].lid, types[i].softdatatype, types[i].offset});
+                {names[i], types[i].lid, types[i].softdatatype, types[i].offset, types[i].symbolCrc});
         out.push_back(std::move(block));
     }
 }
@@ -207,7 +208,8 @@ std::vector<TypeInfoBlock> parseTypeInfoContainer(const std::vector<uint8_t>& pd
     r.u16(); // reserved
     r.u16(); // sequence number
     r.u8();  // transport flags
-    core::vlq::decodeU64(r);  // return value
+    if (core::vlq::decodeU64(r) != 0)
+        throw S7cpException(Error::PlcError, "PLC refused type information");
     r.u32();                  // explore id
     core::vlq::decodeU32(r);  // integrity id
 
@@ -259,9 +261,11 @@ struct Expander {
         }
     }
 
-    void leaf(std::string name, std::vector<uint32_t> lids, uint8_t sdt) {
+    void leaf(std::string name, std::vector<uint32_t> lids, uint8_t sdt, uint32_t crc) {
+        if (out.size() >= 100000)
+            throw S7cpException(Error::Unsupported, "Type contains more than 100000 symbols");
         if (supported(sdt))
-            out.push_back({std::move(name), std::move(lids), sdt});
+            out.push_back({std::move(name), std::move(lids), sdt, crc});
     }
 
     /// Expand into the block `rid` refers to. Missing blocks end the recursion:
@@ -283,6 +287,8 @@ struct Expander {
         path.push_back(var.lid);
         const OffsetInfo& oi = var.offset;
 
+        if ((oi.is1Dim() || oi.isMDim()) && oi.arrayElementCount > 100000)
+            throw S7cpException(Error::Unsupported, "Array exceeds browse limit: " + name);
         if (oi.is1Dim()) {
             // The access id always starts at 0, independent of the lower bound.
             for (uint32_t i = 0; i < oi.arrayElementCount; ++i) {
@@ -296,6 +302,8 @@ struct Expander {
             int dims = 0;
             for (int d = 0; d < 6; ++d)
                 if (oi.mdimArrayElementCount[d] > 0) ++dims;
+            if (!dims || !oi.arrayElementCount)
+                throw S7cpException(Error::ProtocolError, "Invalid dimensions for " + name);
             uint32_t id = 0, n = 1;
             uint32_t xx[6] = {0, 0, 0, 0, 0, 0};
             do {
@@ -328,11 +336,11 @@ struct Expander {
             // itself stays a leaf (packed system types read as one value).
             // Preserve the complete packed DTL alongside its browsable fields.
             const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
-            if (dtl) leaf(name, path, var.softdatatype);
+            if (dtl) leaf(name, path, var.softdatatype, var.symbolCrc);
             if (!expandInto(oi.relationId, name, path, depth + 1) && !dtl)
-                leaf(name, path, var.softdatatype);
+                leaf(name, path, var.softdatatype, var.symbolCrc);
         } else {
-            leaf(name, path, var.softdatatype);
+            leaf(name, path, var.softdatatype, var.symbolCrc);
         }
     }
 
@@ -346,11 +354,11 @@ struct Expander {
             // index and the element's inner LIDs (see Browser eNodeType.StructArray).
             epath.push_back(1);
             const bool dtl = var.softdatatype == softdt::DTL && oi.relationId == dtlTypeId;
-            if (dtl) leaf(ename, epath, var.softdatatype);
+            if (dtl) leaf(ename, epath, var.softdatatype, var.symbolCrc);
             if (!expandInto(oi.relationId, ename, epath, depth + 1) && !dtl)
-                leaf(ename, epath, var.softdatatype);
+                leaf(ename, epath, var.softdatatype, var.symbolCrc);
         } else {
-            leaf(ename, epath, var.softdatatype);
+            leaf(ename, epath, var.softdatatype, var.symbolCrc);
         }
     }
 };

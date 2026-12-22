@@ -109,6 +109,9 @@ struct VarInfo
 
 	ValueType type = ValueType::Null;
 		/// Type of the decoded value.
+
+	uint32_t symbolCrc = 0;
+		/// Symbol check supplied by the PLC in its type information.
 };
 
 

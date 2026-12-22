@@ -116,6 +116,7 @@ void TlsChannel::accept() {
 
 void TlsChannel::negotiate() {
     for (;;) {
+        ERR_clear_error();
         int ret = SSL_do_handshake(_ssl);
         if (ret == 1) return;
         int err = SSL_get_error(_ssl, ret);
@@ -146,6 +147,7 @@ void TlsChannel::handshake(const std::string& certificateSha256) {
 void TlsChannel::send(const uint8_t* plain, size_t len) {
     size_t off = 0;
     while (off < len) {
+        ERR_clear_error();
         int n = SSL_write(_ssl, plain + off, static_cast<int>(len - off));
         if (n <= 0)
             throw S7cpException(Error::TlsError, sslErr("SSL_write"));
@@ -158,6 +160,7 @@ std::vector<uint8_t> TlsChannel::recv() {
     std::vector<uint8_t> plain;
     for (;;) {
         char buf[4096];
+        ERR_clear_error();
         int n = SSL_read(_ssl, buf, sizeof(buf));
         if (n > 0) {
             plain.insert(plain.end(), buf, buf + n);

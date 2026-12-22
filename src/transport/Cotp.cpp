@@ -3,6 +3,7 @@
 // TPKT/COTP handshake and DT framing.
 
 #include "transport/Cotp.h"
+#include <chrono>
 
 #include "s7cp/Errors.h"
 
@@ -117,7 +118,12 @@ void Cotp::sendTpdu(const uint8_t* payload, size_t len) {
 }
 
 std::vector<uint8_t> Cotp::recvTpdu() {
+    using namespace std::chrono;
+    const auto end = steady_clock::now() + milliseconds(_sock.readTimeout());
     for (;;) {
+        const auto left = ceil<milliseconds>(end - steady_clock::now()).count();
+        if (left <= 0)
+            throw S7cpException(Error::Timeout, "COTP response timeout");
         uint8_t tpkt[4];
         _sock.recvAll(tpkt, 4);
         if (tpkt[0] != kTpktVersion)
