@@ -67,6 +67,9 @@ public:
     void requestMode(int32_t mode);
     bool isConnected() const noexcept { return _sock.isConnected(); }
 
+    /// Most addresses that one request of readValues() has.
+    uint32_t tagsPerRead() const noexcept { return _tagsPerReadMax; }
+
     /// Send a complete S7comm+ PDU payload (starting at the opcode; the frame
     /// header/trailer and fragmentation are handled here). Encrypted.
     void sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload);

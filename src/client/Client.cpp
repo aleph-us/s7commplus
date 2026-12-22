@@ -525,6 +525,7 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 	for (uint32_t i = 1; i <= positions.size(); ++i)
 	{
 		ReadResult& result = out[positions[i - 1]];
+		result.request = (i - 1)/_impl->transport.tagsPerRead();
 		const std::string& symbol = symbols[positions[i - 1]];
 		const auto area = addresses[i - 1].accessArea;
 		// Without the timestamps, a value can come from an old address.

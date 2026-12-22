@@ -139,6 +139,11 @@ struct ReadResult
 	bool refused = false;
 		/// True if the PLC refused the whole request, not only this symbol. The
 		/// address of the symbol can still be right.
+
+	uint32_t request = 0;
+		/// Which request of the call has read the symbol, counted from 0, as the
+		/// PLC limits the symbols of a request. The values of one request are of
+		/// the same moment.
 };
 
 
