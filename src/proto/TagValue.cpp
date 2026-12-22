@@ -183,7 +183,8 @@ Value stringFromArray(const proto::DecodedValue& dv, bool wide)
 				continue;
 			}
 		}
-		appendUtf8(v.s, unit);
+		// The PLC can cut a text inside a pair. Half a pair is no character.
+		appendUtf8(v.s, unit >= 0xd800 && unit < 0xe000 ? 0xfffd : unit);
 	}
 	return v;
 }

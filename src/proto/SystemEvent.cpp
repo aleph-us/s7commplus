@@ -96,9 +96,12 @@ int64_t skipNonVlqValue(ByteReader& r, int depth) {
     if (flags == 0)
         return skipNonVlqPayload(r, datatype, depth);
     if (flags == dflags::Array || flags == dflags::AddressArray) {
-        if (datatype == dtype::Struct)
-            throw S7cpException(Error::Unsupported, "SystemEvent: array of Struct");
+        // Null elements take no input, so nothing would limit their number.
+        if (datatype == dtype::Struct || datatype == dtype::Null)
+            throw S7cpException(Error::Unsupported, "SystemEvent: array of Struct or Null");
         uint32_t count = r.u32();
+        if (count > r.remaining())
+            throw S7cpException(Error::ShortRead, "SystemEvent: array longer than the message");
         for (uint32_t i = 0; i < count; ++i) skipNonVlqPayload(r, datatype, depth);
         return 0;
     }
