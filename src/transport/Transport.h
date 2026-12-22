@@ -88,7 +88,8 @@ public:
 
     /// List the datablocks on the PLC (Explore, filtered to the DB class). Each
     /// entry's typeInfoRelId is filled by reading LID 1 of the block.
-    std::vector<proto::DatablockEntry> listDatablocks();
+    std::vector<proto::DatablockEntry> listDatablocks(
+        std::map<uint32_t, proto::BlockRevision>* revisions = nullptr);
 
     /// Read variables by address (GetMultiVariables). Requests larger than the
     /// PLC's TagsPerReadRequestMax are split into several round-trips and the
@@ -99,7 +100,8 @@ public:
 
     /// Write variables (SetMultiVariables), split by TagsPerWriteRequestMax.
     /// Throws on a PLC-reported error; the message lists the failing items.
-    void writeValues(const std::vector<proto::WriteItem>& items);
+    void writeValues(const std::vector<proto::WriteItem>& items,
+                     const std::map<uint32_t, proto::BlockRevision>& revisions);
 
     /// Read a single session attribute via GetVarSubStreamed (Get-family).
     proto::GetVarSubstreamedResponse readSubstreamed(uint32_t address);

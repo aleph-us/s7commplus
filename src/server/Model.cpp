@@ -18,6 +18,8 @@
 #include "proto/TypeInfo.h"
 #include "proto/Value.h"
 #include "s7cp/Errors.h"
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <set>
 
@@ -67,7 +69,8 @@ void describe(ByteWriter& out, const TypeInfoBlock& block)
 	{
 		const auto& offset = field.offset;
 		little(descriptors, field.lid);
-		descriptors.u32(0);
+		// Nonzero declaration metadata, independent of the access-path CRC.
+		little(descriptors, field.lid + 0x10000);
 		descriptors.u8(field.softdatatype);
 		descriptors.u16(static_cast<uint16_t>(offset.kind << 12));
 		descriptors.u8(0);
@@ -237,6 +240,10 @@ Model::Model(const std::vector<Field>& dbs, uint16_t limit)
 		cell.set(v);
 		cells.emplace(Address{ids::ObjectRoot, ids::SystemLimits, id}, std::move(cell));
 	}
+	// Distinct revisions even when two programs are loaded in the same clock tick.
+	static std::atomic<int64_t> nextRevision{
+		std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()};
+	const auto revision = nextRevision.fetch_add(1);
 	Schema schema;
 	ByteWriter dbList;
 	ByteWriter typeList;
@@ -259,6 +266,12 @@ Model::Model(const std::vector<Field>& dbs, uint16_t limit)
 
 		schema.blocks.clear();
 		auto rid = schema.add(db, 0, 1);
+		ByteWriter modified;
+		encodeScalar(modified, dtype::ULInt, revision, 0);
+		cells.emplace(Address{area, ids::BlockInterfaceModified}, Cell{0, 0, false, modified.data()});
+		ByteWriter loaded;
+		encodeScalar(loaded, dtype::Timestamp, revision, 0);
+		cells.emplace(Address{area, ids::BlockLastLoaded}, Cell{0, 0, false, loaded.data()});
 		ByteWriter ref;
 		ValueRID(rid).serialize(ref);
 		cells.emplace(Address{area, ids::DB_ValueActual, 1}, Cell{0, 0, false, ref.data()});

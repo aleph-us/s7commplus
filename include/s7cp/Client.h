@@ -94,7 +94,8 @@ public:
 	std::vector<ReadResult> readEach(const std::vector<std::string>& symbols);
 		/// Returns a separate result for each symbol in request order. An
 		/// unknown or rejected symbol does not prevent reading the other
-		/// symbols. Connection and protocol errors still throw S7cpException.
+		/// symbols. A changed data block discards the batch and throws
+		/// Error::ProgramChanged. The next access refreshes the address book.
 
 	uint32_t softDatatype(const std::string& symbol);
 		/// Returns the Siemens data type identifier for the symbol.
@@ -108,6 +109,9 @@ public:
 	void write(const std::vector<WriteRequest>& requests);
 		/// Resolves and encodes every item before sending the first write. A
 		/// PLC rejection or a transport error can leave some items written.
+		/// Checks the data block revisions before each write request. Changes
+		/// between the check and the write cannot be excluded. Stop writes
+		/// during downloads and browse again afterwards.
 
 	uint32_t subscribe(const std::vector<std::string>& symbols, uint16_t cycleMs);
 		/// Requests change notifications for the specified symbols. The PLC

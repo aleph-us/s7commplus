@@ -9,6 +9,7 @@
 #include "core/Frame.h"
 #include "core/Vlq.h"
 #include "proto/Decode.h"
+#include "proto/GetMultiVariables.h"
 #include "proto/ObjectModel.h"
 #include "proto/SystemEvent.h"
 #include "proto/Value.h"
@@ -269,4 +270,47 @@ TEST_CASE(browse_rejects_refused_explore_and_oversize_arrays)
 	var.offset.kind = proto::OffsetInfo::Array1Dim;
 	var.offset.arrayElementCount = 1000000;
 	CHECK(throwsS7cp([&] { proto::expandSymbols({block}, 1); }));
+}
+
+
+TEST_CASE(block_revision_checks_both_markers_after_user_data)
+{
+	using namespace s7cp::proto;
+	std::vector<ItemAddress> items(1);
+	BlockRevision::request(items, 42);
+	CHECK_EQ(items.size(), size_t(3));
+	CHECK_EQ(items[1].accessArea, 42u);
+	CHECK_EQ(items[1].accessSubArea, ids::BlockInterfaceModified);
+	CHECK_EQ(items[2].accessArea, 42u);
+	CHECK_EQ(items[2].accessSubArea, ids::BlockLastLoaded);
+	CHECK(items[1].lid.empty() && items[2].lid.empty());
+
+	GetMultiVariablesResponse response;
+	auto& modified = response.values[2];
+	modified.datatype = dtype::ULInt;
+	modified.i = 1784404652450393200LL;
+	CHECK(!BlockRevision::decode(response, 2).available());
+	auto& loaded = response.values[3];
+	loaded.datatype = dtype::Timestamp;
+	loaded.i = 1784471934350782700LL;
+	const auto original = BlockRevision::decode(response, 2);
+	CHECK(original.matches(response, 2));
+	++modified.i;
+	CHECK(!original.matches(response, 2));
+	--modified.i;
+	++loaded.i;
+	CHECK(!original.matches(response, 2));
+	--loaded.i;
+	response.errors[1] = 1;
+	CHECK(original.matches(response, 2));
+	response.errors[3] = 1;
+	CHECK(!original.matches(response, 2));
+	response.errors.clear();
+	modified.flags = 1;
+	CHECK(!original.matches(response, 2));
+	modified.flags = 0;
+	loaded.datatype = dtype::ULInt;
+	CHECK(!original.matches(response, 2));
+	response.values.erase(3);
+	CHECK(!original.matches(response, 2));
 }

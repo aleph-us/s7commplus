@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <unordered_map>
 #include <set>
 
@@ -152,6 +153,14 @@ struct Client::Impl
 	// resolve in O(1) per symbol instead of a linear scan.
 	std::unordered_map<std::string, size_t> symbolIndex;
 	bool addressBookValid = false;
+	std::map<uint32_t, proto::BlockRevision> revisions;
+
+	bool needsBrowse(const std::string& symbol) const
+	{
+		// A controller without both timestamps cannot validate a cached path.
+		const auto* var = findSymbol(symbol);
+		return var && !revisions.count(var->relationId);
+	}
 
 	const VarInfo* findSymbol(const std::string& symbol) const
 	{
@@ -210,7 +219,7 @@ std::vector<uint8_t> Client::debugFetchTypeInfoContainer()
 std::vector<VarInfo> Client::browse()
 {
 	_impl->addressBookValid = false;
-	auto dbs = _impl->transport.listDatablocks();
+	auto dbs = _impl->transport.listDatablocks(&_impl->revisions);
 	auto blocks = _impl->transport.browseTypeInfo();
 
 	std::vector<VarInfo> out;
@@ -390,8 +399,10 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 	if (symbols.empty()) return out;
 	// Resolve symbols against the cached address book (built on first use).
 	// Unknown symbols get their error here and are left out of the request.
-	if (!_impl->addressBookValid) browse();
+	if (!_impl->addressBookValid || std::any_of(symbols.begin(), symbols.end(),
+		[this](const auto& name) { return _impl->needsBrowse(name); })) browse();
 	std::vector<proto::ItemAddress> addresses;
+	std::set<uint32_t> areas;
 	std::vector<uint32_t> softTypes; // per request item, to interpret String/WString
 	std::vector<size_t> positions;	 // request item -> index in symbols
 	for (size_t k = 0; k < symbols.size(); ++k)
@@ -407,15 +418,28 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 		adr.accessArea = found->relationId;
 		adr.accessSubArea = found->accessSubArea;
 		adr.lid = found->lids;
-		adr.symbolCrc = found->symbolCrc;
+		if (_impl->revisions.count(found->relationId)) areas.insert(found->relationId);
 		addresses.push_back(adr);
 		softTypes.push_back(found->softdataType);
 		positions.push_back(k);
 	}
 	if (addresses.empty()) return out;
 
-	proto::GetMultiVariablesResponse resp = _impl->transport.readValues(addresses);
-	for (uint32_t i = 1; i <= addresses.size(); ++i)
+	// Append the markers after the values so the last chunk also checks the
+	// program. Do not expose any values from a batch spanning a download.
+	for (auto area: areas) proto::BlockRevision::request(addresses, area);
+	const auto resp = _impl->transport.readValues(addresses);
+	auto offset = static_cast<uint32_t>(positions.size() + 1);
+	for (auto area: areas)
+	{
+		if (!_impl->revisions.at(area).matches(resp, offset))
+		{
+			_impl->addressBookValid = false;
+			throw S7cpException(Error::ProgramChanged, "Data block changed during read. Discarded the batch");
+		}
+		offset += 2;
+	}
+	for (uint32_t i = 1; i <= positions.size(); ++i)
 	{
 		ReadResult& result = out[positions[i - 1]];
 		const std::string& symbol = symbols[positions[i - 1]];
@@ -469,8 +493,10 @@ void Client::write(const std::string& symbol, const Value& value)
 void Client::write(const std::vector<WriteRequest>& requests)
 {
 	if (requests.empty()) return;
-	if (!_impl->addressBookValid) browse();
+	if (!_impl->addressBookValid || std::any_of(requests.begin(), requests.end(),
+		[this](const auto& item) { return _impl->needsBrowse(item.symbol); })) browse();
 	std::vector<proto::WriteItem> items;
+	std::map<uint32_t, proto::BlockRevision> revisions;
 	items.reserve(requests.size());
 	for (const auto& [symbol, value]: requests)
 	{
@@ -482,7 +508,8 @@ void Client::write(const std::vector<WriteRequest>& requests)
 		item.address.accessArea = found->relationId;
 		item.address.accessSubArea = found->accessSubArea;
 		item.address.lid = found->lids;
-		item.address.symbolCrc = found->symbolCrc;
+		const auto revision = _impl->revisions.find(found->relationId);
+		if (revision != _impl->revisions.end()) revisions.insert(*revision);
 
 		core::ByteWriter vw;
 		if ((value.type == ValueType::DTL || value.type == ValueType::DateAndTime) &&
@@ -493,7 +520,7 @@ void Client::write(const std::vector<WriteRequest>& requests)
 			uint64_t stamp = 0;
 			if (found->softdataType == proto::softdt::DTL)
 			{
-				const auto response = _impl->transport.readValues({{found->symbolCrc, found->relationId, found->accessSubArea, found->lids}});
+				const auto response = _impl->transport.readValues({{0, found->relationId, found->accessSubArea, found->lids}});
 				const auto it = response.values.find(1);
 				if (it == response.values.end() || !it->second.packed ||
 					it->second.structId != proto::dtlTypeId || it->second.blob.size() != 12)
@@ -517,7 +544,15 @@ void Client::write(const std::vector<WriteRequest>& requests)
 		item.value = vw.data();
 		items.push_back(std::move(item));
 	}
-	_impl->transport.writeValues(items);
+	try
+	{
+		_impl->transport.writeValues(items, revisions);
+	}
+	catch (const S7cpException& exc)
+	{
+		if (exc.error() == Error::ProgramChanged) _impl->addressBookValid = false;
+		throw;
+	}
 }
 
 
@@ -533,7 +568,6 @@ static void encodeStringWrite(
 	adr.accessArea = var.relationId;
 	adr.accessSubArea = var.accessSubArea;
 	adr.lid = var.lids;
-	adr.symbolCrc = var.symbolCrc;
 	proto::GetMultiVariablesResponse resp = transport.readValues({adr});
 	auto it = resp.values.find(1);
 	if (it == resp.values.end() || it->second.flags == 0 || it->second.elements.size() < 2)

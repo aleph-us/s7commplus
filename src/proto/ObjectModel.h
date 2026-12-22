@@ -100,6 +100,8 @@ constexpr uint32_t NativeObjectsThePLCProgramRid = 3;
 constexpr uint32_t ObjectRoot = 201;
 constexpr uint32_t SystemLimits = 1037;   ///< sub-area of ObjectRoot; LID 1000/1001 = max tags per read/write
 constexpr uint32_t ObjectVariableTypeName = 233;
+constexpr uint32_t BlockInterfaceModified = 2543;
+constexpr uint32_t BlockLastLoaded = 8067;
 constexpr uint32_t GetNewRIDOnServer = 211;
 constexpr uint32_t ClassSubscriptions = 255;
 constexpr uint32_t ClassServerSessionContainer = 284;

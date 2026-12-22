@@ -60,6 +60,29 @@ the new AES-CBC method (firmware V3.1 and newer) are selected automatically
 from the firmware the PLC reports. A user name selects the login with user
 management (firmware V3.1 and newer).
 
+## Address caching and program downloads
+
+The client keeps the declaration checksum from the type information for
+inspection. The access-path checksum has a different meaning. Reads and
+writes leave that field at zero.
+
+When browsing, the client records each data block's interface modification
+and load timestamps. A read includes both attributes for each referenced
+block, split according to the PLC's request limit. If either timestamp changes
+or becomes unreadable, the client discards the batch, invalidates its address
+book and reports `Error::ProgramChanged`. A subsequent read or write rebuilds
+the address book. For blocks without both attributes at browse time, the
+client browses again before using cached symbols.
+
+Writes check the referenced blocks before sending any values and check the
+affected blocks again before each later chunk. The client never replays a
+failed write. Earlier chunks can already have taken effect.
+
+**Suspend writes during program downloads.** The PLC handles the check and
+the write as separate requests. A download between them can escape detection.
+After downloading, browse again, check the new layout and recreate any
+subscriptions. The timestamp checks cover polling and writes only.
+
 ## CPU information, cycle times, mode and clock
 
 `s7cp::Client` reads the order number, firmware and station name with

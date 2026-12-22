@@ -354,7 +354,8 @@ uint16_t Transport::nextSequenceNumber() {
     return _sequenceNumber;
 }
 
-std::vector<proto::DatablockEntry> Transport::listDatablocks() {
+std::vector<proto::DatablockEntry> Transport::listDatablocks(
+        std::map<uint32_t, proto::BlockRevision>* revisions) {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     // Explore is a Get-family function: increment the Get-integrity counter.
     uint32_t integrityId = ++_integrityId;
@@ -386,18 +387,32 @@ std::vector<proto::DatablockEntry> Transport::listDatablocks() {
         lidReads.push_back(adr);
         lidTarget.push_back(i);
     }
+    // Read the change markers with the type references before loading the
+    // type container. A download during the browse then invalidates the result.
+    if (revisions)
+    {
+        revisions->clear();
+        for (auto i: lidTarget)
+            proto::BlockRevision::request(lidReads, resp.datablocks[i].relationId);
+    }
     if (!lidReads.empty()) {
         proto::GetMultiVariablesResponse rd = readValues(lidReads);
         for (size_t j = 0; j < lidTarget.size(); ++j) {
             auto it = rd.values.find(static_cast<uint32_t>(j + 1));
             if (it != rd.values.end() && it->second.datatype == proto::dtype::RID)
                 resp.datablocks[lidTarget[j]].typeInfoRelId = static_cast<uint32_t>(it->second.i);
+            if (revisions)
+            {
+                auto stamp = proto::BlockRevision::decode(rd, static_cast<uint32_t>(lidTarget.size() + 2*j + 1));
+                if (stamp.available()) revisions->emplace(resp.datablocks[lidTarget[j]].relationId, stamp);
+            }
         }
     }
     return resp.datablocks;
 }
 
-void Transport::writeValues(const std::vector<proto::WriteItem>& items) {
+void Transport::writeValues(const std::vector<proto::WriteItem>& items,
+                            const std::map<uint32_t, proto::BlockRevision>& revisions) {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     // Chunk against the PLC's per-request write limit (WriteValues does the
     // same against TagsPerWriteRequestMax).
@@ -406,6 +421,25 @@ void Transport::writeValues(const std::vector<proto::WriteItem>& items) {
         size_t count = std::min<size_t>(items.size() - start, _tagsPerWriteMax);
         std::vector<proto::WriteItem> chunk(items.begin() + static_cast<ptrdiff_t>(start),
                                             items.begin() + static_cast<ptrdiff_t>(start + count));
+        // Validate the whole batch before the first write. Recheck the affected
+        // blocks before later chunks. Never retry a write after a layout change.
+        std::vector<proto::ItemAddress> checks;
+        std::map<uint32_t, uint32_t> offsets;
+        for (const auto& item: start == 0 ? items : chunk)
+        {
+            const auto area = item.address.accessArea;
+            if (revisions.count(area) && offsets.emplace(area, static_cast<uint32_t>(checks.size() + 1)).second)
+                proto::BlockRevision::request(checks, area);
+        }
+        if (!checks.empty())
+        {
+            const auto response = readValues(checks);
+            for (const auto& [area, offset]: offsets)
+                if (!revisions.at(area).matches(response, offset))
+                    throw S7cpException(Error::ProgramChanged, start == 0 ?
+                        "Data block changed before write. No items written" :
+                        "Data block changed between writes. Earlier chunks were written");
+        }
         // SetMultiVariables is a Set-family function: use the Set-integrity counter.
         uint32_t integrityId = ++_integrityIdSet;
         uint16_t seq = nextSequenceNumber();

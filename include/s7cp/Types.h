@@ -111,7 +111,8 @@ struct VarInfo
 		/// Type of the decoded value.
 
 	uint32_t symbolCrc = 0;
-		/// Symbol check supplied by the PLC in its type information.
+		/// Checksum of the declaration. The PLC requires a different checksum
+		/// for an access path. Never copy this value into a read or write.
 };
 
 

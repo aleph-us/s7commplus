@@ -42,7 +42,8 @@ enum class Error
 	Timeout,            /// Operation timed out.
 	PlcError,           /// The PLC returned a nonzero status.
 	AccessDenied,       /// The PLC denied access.
-	Unsupported         /// The requested operation or type is unsupported.
+	Unsupported,        /// The requested operation or type is unsupported.
+	ProgramChanged      /// The PLC data block changed after the last browse.
 };
 
 

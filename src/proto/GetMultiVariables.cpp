@@ -83,4 +83,32 @@ GetMultiVariablesResponse parseGetMultiVariablesResponse(const std::vector<uint8
     return resp;
 }
 
+
+void BlockRevision::request(std::vector<ItemAddress>& addresses, uint32_t area)
+{
+	addresses.push_back({0, area, ids::BlockInterfaceModified, {}});
+	addresses.push_back({0, area, ids::BlockLastLoaded, {}});
+}
+
+
+BlockRevision BlockRevision::decode(const GetMultiVariablesResponse& response, uint32_t first)
+{
+	auto stamp = [&](uint32_t item, uint8_t type) -> int64_t
+	{
+		const auto it = response.values.find(item);
+		if (it == response.values.end() || response.errors.count(item)) return 0;
+		const auto& value = it->second;
+		return !value.flags && value.datatype == type ? value.i : 0;
+	};
+	return {stamp(first, dtype::ULInt), stamp(first + 1, dtype::Timestamp)};
+}
+
+
+bool BlockRevision::matches(const GetMultiVariablesResponse& response, uint32_t first) const
+{
+	const auto current = decode(response, first);
+	return available() && current.interfaceModified == interfaceModified && current.lastLoaded == lastLoaded;
+}
+
+
 } // namespace s7cp::proto
