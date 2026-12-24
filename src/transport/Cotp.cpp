@@ -6,6 +6,8 @@
 
 #include "s7cp/Errors.h"
 
+#include <algorithm>
+
 namespace s7cp::transport {
 
 namespace {
@@ -119,23 +121,40 @@ void Cotp::sendTpdu(const uint8_t* payload, size_t len) {
 }
 
 std::vector<uint8_t> Cotp::recvTpdu() {
-    const auto end = _sock.limit();
-    uint8_t tpkt[4];
-    _sock.recvAll(tpkt, 4, end);
-    if (tpkt[0] != kTpktVersion)
+    std::vector<uint8_t> data;
+    if (!recvTpdu(data, _sock.limit()))
+        throw S7cpException(Error::Timeout, "recv timed out");
+    return data;
+}
+
+bool Cotp::recvTpdu(std::vector<uint8_t>& data, Socket::Clock::time_point end) {
+    if (!fill(4, end)) return false;
+    if (_in[0] != kTpktVersion)
         throw S7cpException(Error::ProtocolError, "bad TPKT header");
-    const uint16_t total = (static_cast<uint16_t>(tpkt[2]) << 8) | tpkt[3];
+    const uint16_t total = (static_cast<uint16_t>(_in[2]) << 8) | _in[3];
     if (total < kTpktCotpHeader)
         throw S7cpException(Error::ProtocolError, "short TPKT");
-    uint8_t cotp[3];
-    _sock.recvAll(cotp, 3, end);
-    if (cotp[1] == 0x80)
+    if (!fill(kTpktCotpHeader, end)) return false;
+    const uint8_t type = _in[5];
+    if (type == 0x80)
         throw S7cpException(Error::TcpReceiveFailed, "PLC sent a disconnect request");
-    if (cotp[1] != kCotpDt)
-        throw S7cpException(Error::ProtocolError, "unexpected COTP packet type " + std::to_string(cotp[1]));
-    std::vector<uint8_t> data(total - kTpktCotpHeader);
-    _sock.recvAll(data.data(), data.size(), end);
-    return data;
+    if (type != kCotpDt)
+        throw S7cpException(Error::ProtocolError, "unexpected COTP packet type " + std::to_string(type));
+    if (!fill(total, end)) return false;
+    data.assign(_in.begin() + kTpktCotpHeader, _in.end());
+    _in.clear();
+    return true;
+}
+
+bool Cotp::fill(size_t size, Socket::Clock::time_point end) {
+    // Leave the next packet in the socket: only there does readable() see it.
+    while (_in.size() < size) {
+        uint8_t part[4096];
+        const size_t n = _sock.recvSome(part, std::min<size_t>(sizeof(part), size - _in.size()), end);
+        if (n == 0) return false;
+        _in.insert(_in.end(), part, part + n);
+    }
+    return true;
 }
 
 } // namespace s7cp::transport

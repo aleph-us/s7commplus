@@ -217,10 +217,11 @@ between samples can be missed. Each change includes a value or an individual
 read error. Alarm deliveries include transition, identifiers, state and
 available localized texts. Alarm acknowledgement is outside this API.
 
-The wait returns false on idle timeout. Transport failures throw. The wait
-pings the PLC when nothing has arrived from it for six times the connection
-timeout (30 s by default), and throws if it does not answer. A wait of 0
-never pings, so a loop that only polls must call `ping()` itself.
+The wait returns false on idle timeout, also when a delivery has come only in
+part. The next call goes on with it. Transport failures throw. The wait pings
+the PLC when nothing has arrived from it for six times the connection timeout
+(30 s by default), and throws if it does not answer. A wait of 0 never pings,
+so a loop that only polls must call `ping()` itself.
 
 Calls on one session must be serialized. Replies to ordinary reads and writes
 can arrive interleaved with notifications, which are queued until consumed.

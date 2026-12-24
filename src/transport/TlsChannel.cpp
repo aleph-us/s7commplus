@@ -90,11 +90,17 @@ void TlsChannel::pumpOutgoing() {
         _cotp.sendTpdu(out);
 }
 
-bool TlsChannel::feedOneTpdu() {
-    std::vector<uint8_t> in = _cotp.recvTpdu();
-    if (in.empty()) return false;
-    int written = BIO_write(_rbio, in.data(), static_cast<int>(in.size()));
-    if (written <= 0 || static_cast<size_t>(written) != in.size())
+bool TlsChannel::feedOneTpdu() { return feed(_cotp.recvTpdu()); }
+
+bool TlsChannel::feedOneTpdu(Socket::Clock::time_point end) {
+    std::vector<uint8_t> packet;
+    return _cotp.recvTpdu(packet, end) && feed(packet);
+}
+
+bool TlsChannel::feed(const std::vector<uint8_t>& packet) {
+    if (packet.empty()) return false;
+    int written = BIO_write(_rbio, packet.data(), static_cast<int>(packet.size()));
+    if (written <= 0 || static_cast<size_t>(written) != packet.size())
         throw S7cpException(Error::TlsError, "BIO_write (rbio) short");
     return true;
 }

@@ -11,8 +11,8 @@
 namespace s7cp::transport {
 
 /// Minimal blocking TCP socket with a read timeout, portable across POSIX and
-/// Winsock. Only what the S7comm+ transport needs: connect, send-all,
-/// recv-exactly.
+/// Winsock. Only what the S7comm+ transport needs: connect, send-all and
+/// receive.
 class Socket {
 public:
     Socket() = default;
@@ -51,6 +51,13 @@ public:
     /// Receive exactly `len` bytes into `buf`. Throws on error/timeout/EOF.
     void recvAll(uint8_t* buf, size_t len, Clock::time_point end);
 
+    /// Receive what has come, up to `len` bytes. Returns 0 if nothing comes until
+    /// `end`. Throws on error/EOF.
+    size_t recvSome(uint8_t* buf, size_t len, Clock::time_point end);
+
+    /// When the last bytes were received.
+    Clock::time_point heard() const { return _heard; }
+
 private:
 #ifdef _WIN32
     using Handle = uintptr_t; // SOCKET
@@ -64,6 +71,7 @@ private:
     Handle _fd = kInvalid;
     const std::atomic<bool>* _stopping = nullptr; // non-null for a borrowed server socket
     std::chrono::steady_clock::time_point _deadline;
+    Clock::time_point _heard;
     int _readTimeoutMs = 5000;
 };
 

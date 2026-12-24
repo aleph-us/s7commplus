@@ -194,7 +194,7 @@ private:
     /// request, every part of the answer moves `end` to a new limit.
     std::vector<uint8_t> receive(Socket::Clock::time_point& end, bool request);
 
-    /// waitNotification() pings when no packet has arrived for this many
+    /// waitNotification() pings when nothing has arrived for this many
     /// connection timeouts: 30 s with the default of 5 s.
     static constexpr int kIdleTimeouts = 6;
 
@@ -212,7 +212,6 @@ private:
     std::map<uint32_t, Subscription> _subscriptions;
     std::deque<std::vector<uint8_t>> _pending;
     size_t _queuedBytes = 0;
-    Socket::Clock::time_point _heard; ///< when the last packet arrived
     Socket _sock;
     std::unique_ptr<Cotp> _cotp;
     std::unique_ptr<TlsChannel> _tls;

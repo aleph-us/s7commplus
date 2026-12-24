@@ -911,7 +911,7 @@ bool Transport::waitNotification(Notification& result, int timeoutMs)
 		throw S7cpException(Error::Unsupported, "Expected an active subscription and nonnegative timeout");
 	using std::chrono::milliseconds;
 	const auto caller = Socket::Clock::now() + milliseconds(timeoutMs);
-	const auto idle = [this] { return _heard + kIdleTimeouts*milliseconds(_sock.readTimeout()); };
+	const auto idle = [this] { return _sock.heard() + kIdleTimeouts*milliseconds(_sock.readTimeout()); };
 	for (;;)
 	{
 		std::vector<uint8_t> pdu;
@@ -1047,10 +1047,10 @@ try
         // answer must not extend a request.
         if (request && Socket::Clock::now() >= end) return {};
         if (!_sock.readable(end)) return {};
-        const bool data = _tls->feedOneTpdu();
-        _heard = Socket::Clock::now();
+        // The rest of a packet can come after the end of a request, but not of a wait.
+        const bool data = _tls->feedOneTpdu(request ? _sock.limit() : end);
         // A wait whose time is up takes what has arrived, but does not follow empty packets.
-        if (!data && _heard >= end) return {};
+        if (!data && Socket::Clock::now() >= end) return {};
     }
 }
 catch (...)

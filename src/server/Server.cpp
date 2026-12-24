@@ -390,8 +390,8 @@ public:
 					_buffer = tls.decrypt();
 					if (_buffer.empty())
 					{
-						// Go back to deliver() after every packet: it may carry no request.
-						if (_socket.readable(transport::Socket::Clock::now() + std::chrono::milliseconds(wait))) tls.feedOneTpdu();
+						// Go back to deliver() in time, and after every packet: it may carry no request.
+						tls.feedOneTpdu(transport::Socket::Clock::now() + std::chrono::milliseconds(wait));
 						continue;
 					}
 				}

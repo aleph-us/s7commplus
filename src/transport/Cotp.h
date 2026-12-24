@@ -32,12 +32,20 @@ public:
     /// Returns an empty result for an empty (7-byte) keep-alive packet.
     std::vector<uint8_t> recvTpdu();
 
+    /// The same, but returns false if the packet is not complete at `end`. The
+    /// next call goes on with it.
+    bool recvTpdu(std::vector<uint8_t>& data, Socket::Clock::time_point end);
+
     /// TPDU size (in bytes) the PLC granted in the Connection Confirm, read from
     /// the CC's tpdu-size parameter (2^value). 0 until connect() succeeds.
     uint32_t tpduSize() const { return _tpduSize; }
 
 private:
+    /// Receives until `_in` has `size` bytes. Returns false if it has fewer at `end`.
+    bool fill(size_t size, Socket::Clock::time_point end);
+
     Socket& _sock;
+    std::vector<uint8_t> _in; ///< the part of the next packet that has come
     uint32_t _tpduSize = 0;
 };
 

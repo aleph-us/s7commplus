@@ -41,6 +41,10 @@ public:
     /// Reads one packet for decrypt(). Returns false when it carries no data.
     bool feedOneTpdu();
 
+    /// The same, but also returns false when the packet is not complete at `end`.
+    /// The next call goes on with it.
+    bool feedOneTpdu(Socket::Clock::time_point end);
+
     /// TLS exporter secret with label "EXPERIMENTAL_OMS" (32 bytes), consumed by
     /// the S7comm+ legitimation step.
     std::array<uint8_t, 32> exporterSecret() const;
@@ -48,6 +52,7 @@ public:
 private:
     void negotiate();
     void pumpOutgoing();          // drain the write-BIO to the COTP channel
+    bool feed(const std::vector<uint8_t>& packet); // hand it to OpenSSL, false if it is empty
 
     Cotp& _cotp;
     SSL_CTX* _ctx = nullptr;

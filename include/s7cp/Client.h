@@ -168,8 +168,9 @@ public:
 
 	bool waitNotification(Notification& result, int timeoutMs);
 		/// Waits for a delivery on any subscription. Returns false on idle
-		/// timeout. Zero checks queued or immediately available data. Like
-		/// other client operations, serialize calls on the same session.
+		/// timeout. Zero checks queued or immediately available data. The next
+		/// call goes on with a delivery that has come only in part. Like other
+		/// client operations, serialize calls on the same session.
 		///
 		/// Pings the PLC when nothing has arrived from it for six times the
 		/// connection timeout, 30 s by default, and throws S7cpException if it

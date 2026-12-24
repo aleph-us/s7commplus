@@ -243,20 +243,29 @@ void Socket::sendAll(const uint8_t* data, size_t len) {
 void Socket::recvAll(uint8_t* buf, size_t len, Clock::time_point end) {
     size_t got = 0;
     while (got < len) {
-        if (!readable(end))
+        const size_t n = recvSome(buf + got, len - got, end);
+        if (n == 0)
             throw S7cpException(Error::Timeout, "recv timed out");
+        got += n;
+    }
+}
+
+size_t Socket::recvSome(uint8_t* buf, size_t len, Clock::time_point end) {
+    for (;;) {
+        if (!readable(end)) return 0;
 #ifdef _WIN32
-        int n = ::recv(static_cast<SOCKET>(_fd), reinterpret_cast<char*>(buf + got),
-                       static_cast<int>(len - got), 0);
+        int n = ::recv(static_cast<SOCKET>(_fd), reinterpret_cast<char*>(buf),
+                       static_cast<int>(len), 0);
 #else
-        ssize_t n = ::recv(_fd, buf + got, len - got, 0);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = ::recv(_fd, buf, len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 #endif
         if (n == 0)
             throw S7cpException(Error::TcpReceiveFailed, "connection closed by peer");
         if (n < 0)
             throw S7cpException(Error::TcpReceiveFailed, "recv failed (err " + std::to_string(lastErr()) + ")");
-        got += static_cast<size_t>(n);
+        _heard = Clock::now();
+        return static_cast<size_t>(n);
     }
 }
 

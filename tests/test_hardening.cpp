@@ -250,6 +250,35 @@ TEST_CASE(cotp_packet_has_one_time_limit) {
     CHECK_EQ(int(errorOf([&] { cotp.recvTpdu(); })), int(Error::Timeout));
     sender.join();
 }
+
+TEST_CASE(cotp_packet_comes_in_parts) {
+    // A wait that ends too early keeps the part for the next wait or request.
+    const std::vector<uint8_t> packet{3, 0, 0, 10, 2, 0xf0, 0x80, 1, 2, 3};
+    const std::vector<uint8_t> content{1, 2, 3};
+    for (size_t split = 0; split < packet.size(); ++split) {
+        for (const bool request : {false, true}) {
+            Link link(5000);
+            transport::Cotp cotp(link.socket);
+            std::vector<uint8_t> data;
+            const auto now = transport::Socket::Clock::now();
+            link.write({packet.begin(), packet.begin() + split});
+            CHECK(!cotp.recvTpdu(data, now));
+            const auto heard = link.socket.heard();
+            CHECK_EQ(heard >= now, split > 0);
+            CHECK(!cotp.recvTpdu(data, now));
+            CHECK(link.socket.heard() == heard); // nothing has come since
+
+            link.write({packet.begin() + split, packet.end()});
+            link.write(packet);
+            if (request) data = cotp.recvTpdu();
+            else CHECK(cotp.recvTpdu(data, now));
+            CHECK(data == content);
+            CHECK(link.socket.readable(now)); // the next packet
+            CHECK(cotp.recvTpdu() == content);
+            CHECK(!link.socket.readable(now));
+        }
+    }
+}
 #endif
 
 // --- SystemEvent parsing -----------------------------------------------------
