@@ -167,7 +167,7 @@ private:
     std::vector<proto::DatablockEntry> exploreDatablocks();
 
     /// Read the timestamps of the datablocks. Blocks without them are left out.
-    /// Throws Error::PlcError if the PLC has them but refuses the request.
+    /// Throws Error::PlcError if the PLC refuses a request.
     std::map<uint32_t, proto::BlockRevision> readRevisions(const std::vector<proto::DatablockEntry>& blocks);
 
     /// One GetMultiVariables round-trip (at most _tagsPerReadMax addresses).
@@ -219,7 +219,6 @@ private:
     uint32_t _integrityIdSet = 0;  // counter for Set-family requests
     uint32_t _tagsPerReadMax = 20;  // PLC limit, refreshed from SystemLimits
     uint32_t _tagsPerWriteMax = 20; // PLC limit, refreshed from SystemLimits
-    bool _timestamps = false; // the PLC has sent timestamps of datablocks
     std::vector<uint8_t> _omsSecret; // rolled key state for repeated new-method legitimation
 };
 

@@ -81,6 +81,10 @@ the results have `refused` set and the message holds the status of the PLC.
 The address book stays valid then. It is loaded again when the PLC refuses to
 read a data block for 10 minutes, because its address can be the reason.
 
+Loading the address book fails with `Error::PlcError` if the PLC refuses to
+read the timestamps of a data block. Without them, the client would not notice
+the next download.
+
 Inputs, outputs, bit memory, timers and counters have no such timestamps. The
 PLC may not have them for a data block either. The client cannot see when a
 download moves one of these variables. It loads the address book again before

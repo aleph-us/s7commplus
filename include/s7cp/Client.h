@@ -92,6 +92,9 @@ public:
 	void refresh();
 		/// Fetches the symbolic address book from the PLC and replaces the one
 		/// used for reads and writes. Call it after changing the PLC program.
+		///
+		/// Throws S7cpException with Error::PlcError if the PLC refuses one of
+		/// the requests. The next access then tries again.
 
 	VarInfo find(const std::string& symbol);
 		/// Describes one variable, loading the address book on first use. The

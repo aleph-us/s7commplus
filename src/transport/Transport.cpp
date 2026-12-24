@@ -347,7 +347,6 @@ void Transport::abortSession() noexcept {
     _integrityIdSet = 0;
     _tagsPerReadMax = 20;
     _tagsPerWriteMax = 20;
-    _timestamps = false;
     _omsSecret.clear();
 }
 
@@ -390,14 +389,15 @@ std::map<uint32_t, proto::BlockRevision> Transport::readRevisions(
     uint32_t item = 1;
     for (const auto& db : blocks) {
         if (db.number == 0) continue;
-        const auto stamp = proto::BlockRevision::decode(resp, item);
-        if (stamp.available()) revisions.emplace(db.relationId, stamp);
-        else if (_timestamps && !resp.answered(item))
+        // An error says that the block has no such timestamp. No answer says nothing,
+        // and then a later download of the block would not be noticed.
+        if (!resp.answered(item) || !resp.answered(item + 1))
             throw S7cpException(Error::PlcError, "The PLC refused to read the timestamps of the data blocks (status " +
                 core::hex(resp.returnValue) + ")");
+        const auto stamp = proto::BlockRevision::decode(resp, item);
+        if (stamp.available()) revisions.emplace(db.relationId, stamp);
         item += 2;
     }
-    if (!revisions.empty()) _timestamps = true;
     return revisions;
 }
 
@@ -450,14 +450,14 @@ std::vector<proto::DatablockEntry> Transport::listDatablocks(
             blocks[lidTarget[j]].typeInfoRelId = static_cast<uint32_t>(it->second.i);
     }
 
-    // The PLC has answered this request. If it has timestamps now for a block that
-    // had none before, it refused to read them only for a moment. Without them,
-    // nothing would notice the next download.
+    // While a download replaces a block, the block has no timestamps. If they are
+    // there now, its type can be older than they are. Without them, nothing would
+    // notice the next download.
     if (revisions && revisions->size() < lidReads.size()) {
         for (const auto& entry : readRevisions(blocks))
             if (!revisions->count(entry.first))
                 throw S7cpException(Error::PlcError,
-                    "The PLC refused to read the timestamps of the data blocks for a moment. Try again");
+                    "The timestamps of a data block appeared during the browse. Browse again after the download");
     }
     return blocks;
 }
