@@ -113,8 +113,14 @@ public:
 		/// download moves them, so an older address book is loaded again first.
 		/// For a write the limit is never longer than write.
 		///
-		/// The time also limits how long the PLC can refuse reads until the
-		/// address book is loaded again: an old address can be the reason.
+		/// The time also limits how long the PLC can refuse the reads of a
+		/// variable, also those before a write, until the address book is
+		/// loaded again: an old address can be the reason.
+		///
+		/// The access that loads the address book for one of these reasons
+		/// throws Error::ProgramChanged, without reading or writing anything,
+		/// if a variable in use has another address, type or array bounds, or
+		/// is gone. The next access uses the new address book.
 
 	std::vector<DatablockInfo> listDatablocks();
 		/// Returns the data blocks discovered on the PLC.

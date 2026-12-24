@@ -489,7 +489,7 @@ void Transport::writeValues(const std::vector<proto::WriteItem>& items,
             {
                 if (revisions.at(area).matches(response, offset)) continue;
                 if (!response.answered(offset) || !response.answered(offset + 1))
-                    throw S7cpException(Error::PlcError,
+                    throw RequestRefused(
                         "The PLC refused to read the timestamps of a data block before a write (status " +
                         core::hex(response.returnValue) + ")" + (start == 0 ? "" : ". Earlier chunks were written"));
                 throw S7cpException(Error::ProgramChanged, start == 0 ?

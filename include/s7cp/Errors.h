@@ -43,7 +43,7 @@ enum class Error
 	PlcError,           /// The PLC returned a nonzero status.
 	AccessDenied,       /// The PLC denied access.
 	Unsupported,        /// The requested operation or type is unsupported.
-	ProgramChanged      /// The PLC data block changed after the last browse.
+	ProgramChanged      /// The PLC program changed after the last browse.
 };
 
 

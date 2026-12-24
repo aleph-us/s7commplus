@@ -24,6 +24,12 @@
 
 namespace s7cp::transport {
 
+/// The PLC refused a whole request. This says nothing about its single items.
+class RequestRefused : public S7cpException {
+public:
+    explicit RequestRefused(const std::string& what) : S7cpException(Error::PlcError, what) {}
+};
+
 // Orchestrates the full S7comm+ transport stack and presents the session layer
 // a simple PDU-in / PDU-out interface.
 //
@@ -113,6 +119,7 @@ public:
 
     /// Write variables (SetMultiVariables), split by TagsPerWriteRequestMax.
     /// Throws on a PLC-reported error; the message lists the failing items.
+    /// Throws RequestRefused if the PLC refuses to read the timestamps.
     void writeValues(const std::vector<proto::WriteItem>& items,
                      const std::map<uint32_t, proto::BlockRevision>& revisions);
 

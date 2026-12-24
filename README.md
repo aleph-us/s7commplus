@@ -78,8 +78,9 @@ timestamp changes or becomes unreadable, the client discards the batch,
 invalidates its address book and reports `Error::ProgramChanged`. A subsequent
 read or write rebuilds the address book. If the PLC refuses a whole request,
 the results have `refused` set and the message holds the status of the PLC.
-The address book stays valid then. It is loaded again when the PLC refuses to
-read a data block for 10 minutes, because its address can be the reason.
+The address book stays valid then. It is loaded again when the PLC refuses the
+reads of a variable for 10 minutes, also those before a write, because an old
+address can be the reason.
 
 Loading the address book fails with `Error::PlcError` if the PLC refuses to
 read the timestamps of a data block. Without them, the client would not notice
@@ -94,6 +95,13 @@ download moves one of these variables. It loads the address book again before
 
 Until then, after a download, a read can return the value of another variable
 and a write can change another variable. `setRefreshTime()` changes these times.
+
+After a lasting refusal and when the address book is too old, the client loads
+it without being asked. If a variable in use has another address, type or array
+bounds then, or is gone, the access fails with `Error::ProgramChanged` before
+anything is read or written. The next access uses the new address book. After
+this error, look up the arrays in use again: the names of their elements depend
+on the bounds.
 
 Writes check the referenced blocks before sending any values and check the
 affected blocks again before each later chunk. The client never replays a

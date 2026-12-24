@@ -22,6 +22,7 @@
 #include <map>
 #include <unordered_map>
 #include <set>
+#include <tuple>
 
 #include "core/ByteBuffer.h"
 #include "core/Hex.h"
@@ -196,9 +197,8 @@ struct Client::Impl
 	Clock::time_point refreshed;
 	std::chrono::milliseconds refreshTime = std::chrono::minutes(10);
 	std::chrono::milliseconds writeTime = std::chrono::seconds(10);
-	std::map<uint32_t, Clock::time_point> refusedSince; // areas that the PLC does not read
-	// The symbols used since the last refresh. A program can have too many to
-	// expand them all.
+	std::map<std::string, Clock::time_point> refusedSince; // symbols that the PLC does not answer for
+	// The symbols in use. A program can have too many to expand them all.
 	std::unordered_map<std::string, Lookup> lookups;
 
 	const Lookup& lookup(const std::string& symbol)
@@ -241,6 +241,63 @@ struct Client::Impl
 		const auto& found = lookup(symbol);
 		return found.problem.empty() && !revisions.count(found.info.relationId);
 	}
+
+	void refused(const std::string& symbol)
+		/// A refusal that lasts can come from an address that is gone.
+	{
+		const auto since = refusedSince.emplace(symbol, Clock::now()).first->second;
+		if (passed(since, refreshTime)) addressBookValid = false;
+	}
+
+	void forget()
+		/// Drops all that is known of the program. The caller starts anew.
+	{
+		addressBookValid = false;
+		lookups.clear();
+	}
+
+	void reload(Client& client)
+		/// Loads the address book for a caller that has not asked for it. The
+		/// caller can have kept the names of array elements or a type, so it has
+		/// to learn if a variable that it uses has changed.
+	{
+		const auto known = lookups; // a load that fails leaves them for the next one
+		client.refresh();
+		const auto layout = [](const VarInfo& info)
+		{
+			return std::tie(info.relationId, info.accessSubArea, info.lids, info.softdataType, info.dimensions, info.lowerBounds);
+		};
+		for (const auto& [symbol, old]: known)
+		{
+			// A name that was unknown can have appeared.
+			if (old.info.symbol.empty() || layout(lookup(symbol).info) == layout(old.info)) continue;
+			throw S7cpException(Error::ProgramChanged, "'" + symbol + "' changed in the PLC program. No items read or written");
+		}
+	}
+
+	proto::GetMultiVariablesResponse readBeforeWrite(const std::string& symbol)
+		/// Reads a variable whose present value shows how to write it. Checks its
+		/// data block too, because an old address can belong to another variable.
+	{
+		const auto& info = lookup(symbol).info;
+		std::vector<proto::ItemAddress> addresses{{0, info.relationId, info.accessSubArea, info.lids}};
+		const auto revision = revisions.find(info.relationId);
+		if (revision != revisions.end()) proto::BlockRevision::request(addresses, info.relationId);
+		auto response = transport.readValues(addresses);
+		for (uint32_t item = 1; item <= addresses.size(); ++item)
+		{
+			if (response.answered(item)) continue;
+			refused(symbol);
+			throw S7cpException(Error::PlcError, "write: the PLC refused to read '" + symbol + "' (status " +
+				core::hex(response.returnValue) + ")");
+		}
+		if (revision != revisions.end() && !revision->second.matches(response, 2))
+		{
+			forget();
+			throw S7cpException(Error::ProgramChanged, "Data block changed before write. No items written");
+		}
+		return response;
+	}
 };
 
 
@@ -254,7 +311,7 @@ Client::~Client() = default;
 void Client::connect(const std::string& host, uint16_t port, int timeoutMs, const std::string& password,
 	const std::string& username, const std::string& certificateSha256)
 {
-	_impl->addressBookValid = false;
+	_impl->forget();
 	_impl->transport.connect(host, port, timeoutMs, password, username, certificateSha256);
 }
 
@@ -336,7 +393,7 @@ void Client::refresh()
 
 VarInfo Client::find(const std::string& symbol)
 {
-	if (!_impl->addressBookValid) refresh();
+	if (!_impl->addressBookValid) _impl->reload(*this);
 	const auto& found = _impl->lookup(symbol);
 	if (found.info.symbol.empty()) throw S7cpException(Error::Unsupported, found.problem);
 	return found.info;
@@ -420,7 +477,7 @@ uint32_t Client::subscribe(const std::vector<std::string>& symbols, uint16_t cyc
 {
 	if (symbols.empty() || !cycleMs || symbols.size() > proto::maxReferences)
 		throw S7cpException(Error::Unsupported, "Expected 1 to 1024 symbols and a nonzero cycle time");
-	if (!_impl->addressBookValid) refresh();
+	if (!_impl->addressBookValid) _impl->reload(*this);
 	std::set<std::string> unique;
 	std::vector<VarInfo> tags;
 	for (const auto& symbol: symbols)
@@ -481,7 +538,7 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 	// Resolve symbols against the cached address book (built on first use).
 	// Unknown symbols get their error here and are left out of the request.
 	if (!_impl->addressBookValid || std::any_of(symbols.begin(), symbols.end(),
-		[this](const auto& name) { return _impl->expired(name, _impl->refreshTime); })) refresh();
+		[this](const auto& name) { return _impl->expired(name, _impl->refreshTime); })) _impl->reload(*this);
 	std::vector<proto::ItemAddress> addresses;
 	std::set<uint32_t> areas;
 	std::vector<uint32_t> softTypes; // per request item, to interpret String/WString
@@ -517,7 +574,7 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 		if (!resp.answered(offset) || !resp.answered(offset + 1)) refused.insert(area);
 		else if (!_impl->revisions.at(area).matches(resp, offset))
 		{
-			_impl->addressBookValid = false;
+			_impl->forget();
 			throw S7cpException(Error::ProgramChanged, "Data block changed during read. Discarded the batch");
 		}
 		offset += 2;
@@ -531,15 +588,13 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 		// Without the timestamps, a value can come from an old address.
 		if (!resp.answered(i) || refused.count(area))
 		{
-			// A refusal that lasts can come from an address that is gone.
-			const auto since = _impl->refusedSince.emplace(area, Impl::Clock::now()).first->second;
-			if (Impl::passed(since, _impl->refreshTime)) _impl->addressBookValid = false;
+			_impl->refused(symbol);
 			result.refused = true;
 			result.error = static_cast<int>(Error::PlcError);
 			result.message = "read: the PLC refused the request for '" + symbol + "' (status " + core::hex(resp.returnValue) + ")";
 			continue;
 		}
-		_impl->refusedSince.erase(area);
+		_impl->refusedSince.erase(symbol);
 		auto it = resp.values.find(i);
 		if (it == resp.values.end())
 		{
@@ -564,11 +619,11 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 
 
 static void encodeStringWrite(
-	transport::Transport& transport, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw);
+	const proto::GetMultiVariablesResponse& resp, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw);
 
 uint32_t Client::softDatatype(const std::string& symbol)
 {
-	if (!_impl->addressBookValid) refresh();
+	if (!_impl->addressBookValid) _impl->reload(*this);
 	const auto& [info, problem] = _impl->lookup(symbol);
 	if (!problem.empty()) throw S7cpException(Error::Unsupported, problem);
 	return info.softdataType;
@@ -593,7 +648,7 @@ void Client::write(const std::vector<WriteRequest>& requests)
 	// A write to an old address changes another variable, so the limit is short.
 	const auto limit = (std::min)(_impl->refreshTime, _impl->writeTime);
 	if (!_impl->addressBookValid || std::any_of(requests.begin(), requests.end(),
-		[&](const auto& item) { return _impl->expired(item.symbol, limit); })) refresh();
+		[&](const auto& item) { return _impl->expired(item.symbol, limit); })) _impl->reload(*this);
 	std::vector<proto::WriteItem> items;
 	std::map<uint32_t, proto::BlockRevision> revisions;
 	items.reserve(requests.size());
@@ -619,7 +674,7 @@ void Client::write(const std::vector<WriteRequest>& requests)
 			uint64_t stamp = 0;
 			if (info.softdataType == proto::softdt::DTL)
 			{
-				const auto response = _impl->transport.readValues({{0, info.relationId, info.accessSubArea, info.lids}});
+				const auto response = _impl->readBeforeWrite(symbol);
 				const auto it = response.values.find(1);
 				if (it == response.values.end() || !it->second.packed ||
 					it->second.structId != proto::dtlTypeId || it->second.blob.size() != 12)
@@ -631,7 +686,7 @@ void Client::write(const std::vector<WriteRequest>& requests)
 		}
 		else if (tag::isStringSdt(info.softdataType))
 		{
-			encodeStringWrite(_impl->transport, info, value.s, vw);
+			encodeStringWrite(_impl->readBeforeWrite(symbol), info, value.s, vw);
 		}
 		else
 		{
@@ -648,27 +703,28 @@ void Client::write(const std::vector<WriteRequest>& requests)
 	{
 		_impl->transport.writeValues(items, revisions);
 	}
-	catch (const S7cpException& exc)
+	catch (const transport::RequestRefused&)
 	{
-		if (exc.error() == Error::ProgramChanged) _impl->addressBookValid = false;
+		for (const auto& item: requests) _impl->refused(item.symbol);
 		throw;
 	}
+	catch (const S7cpException& exc)
+	{
+		if (exc.error() == Error::ProgramChanged) _impl->forget();
+		throw;
+	}
+	for (const auto& item: requests) _impl->refusedSince.erase(item.symbol);
 }
 
 
 static void encodeStringWrite(
-	transport::Transport& transport, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw)
+	const proto::GetMultiVariablesResponse& resp, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw)
 {
 	// String/WString tags live on the wire as a char array with a two-element
 	// [max, current] length header. The declared max length is not part of the
-	// browse data, so read the tag once and take it from element 0 - writing
+	// browse data, so take it from element 0 of the present value - writing
 	// more than the declared capacity would be rejected (or truncated) by the
 	// PLC. The array forms mirror PlcTagString/PlcTagWString.GetWriteValue.
-	proto::ItemAddress adr;
-	adr.accessArea = var.relationId;
-	adr.accessSubArea = var.accessSubArea;
-	adr.lid = var.lids;
-	proto::GetMultiVariablesResponse resp = transport.readValues({adr});
 	auto it = resp.values.find(1);
 	if (it == resp.values.end() || it->second.flags == 0 || it->second.elements.size() < 2)
 		throw S7cpException(
