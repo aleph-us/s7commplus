@@ -2,10 +2,11 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
-#include "core/ByteBuffer.h"
+#include "proto/Explore.h"
 
 namespace s7cp::proto {
 
@@ -55,8 +56,7 @@ struct OffsetInfo {
                kind == Array1Dim || kind == Struct1Dim;
     }
     bool isMDim() const {
-        // FbArray reports neither.
-        return kind == StructElemArrayMDim || kind == StructElemStructMDim ||
+        return kind == FbArray || kind == StructElemArrayMDim || kind == StructElemStructMDim ||
                kind == ArrayMDim || kind == StructMDim;
     }
 
@@ -72,6 +72,7 @@ struct TypeInfoVariable {
     uint32_t lid = 0;
     uint8_t softdatatype = 0;
     OffsetInfo offset;
+    uint32_t symbolCrc = 0;
 };
 
 struct TypeInfoBlock {
@@ -79,22 +80,43 @@ struct TypeInfoBlock {
     std::vector<TypeInfoVariable> variables;
 };
 
-/// Parse the whole type-info container PDU into per-block variable lists.
-std::vector<TypeInfoBlock> parseTypeInfoContainer(const std::vector<uint8_t>& pdu);
+/// The type-info blocks of a PLC program by their RID.
+using TypeInfoBlocks = std::map<uint32_t, TypeInfoBlock>;
 
-/// One readable/writable leaf symbol produced by expansion.
+struct TypeInfoResponse : ExploreHeader {
+    TypeInfoBlocks blocks; ///< empty if the PLC refused the request
+};
+
+/// Parse the whole type-info container PDU into per-block variable lists.
+TypeInfoResponse parseTypeInfoContainer(const std::vector<uint8_t>& pdu);
+
+/// One readable/writable leaf symbol, or an array found by findSymbol().
 struct ExpandedVar {
     std::string name;           ///< symbol path below the block, e.g. ".motor.speed" or ".arr[3]"
     std::vector<uint32_t> lids; ///< LID access path within the block
     uint8_t softdatatype = 0;
+    uint32_t symbolCrc = 0;
+    std::vector<int> dimensions{};  ///< array only: elements per dimension, outermost first
+    std::vector<int> lowerBounds{}; ///< array only: first index of each dimension
 };
+
+constexpr size_t maxSymbols = 100000; ///< limit for a list of all symbols
 
 /// Expand one block's variables into leaf symbols, recursing into structs, UDTs
 /// and system types via their relation ids and unrolling array elements
 /// (no byte offsets).
 /// `rootTypeInfoRid` selects the block to start from (a DB's type-info RID);
 /// missing related blocks simply end the recursion there.
-std::vector<ExpandedVar> expandSymbols(const std::vector<TypeInfoBlock>& blocks,
-                                       uint32_t rootTypeInfoRid);
+/// Returns at most `limit` symbols and sets `truncated` if there are more. An
+/// array is returned with all its elements or not at all.
+std::vector<ExpandedVar> expandSymbols(const TypeInfoBlocks& blocks, uint32_t rootTypeInfoRid,
+                                       size_t limit = maxSymbols, bool* truncated = nullptr);
+
+/// Find one symbol below a block without expanding the others, so that the size
+/// of the program does not matter. The name of an array without an index finds
+/// the array itself, but not for an array of structs. Two results mean that the
+/// name is ambiguous.
+std::vector<ExpandedVar> findSymbol(const TypeInfoBlocks& blocks, uint32_t rootTypeInfoRid,
+                                    const std::string& name);
 
 } // namespace s7cp::proto

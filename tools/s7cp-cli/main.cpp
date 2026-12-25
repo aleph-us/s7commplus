@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// s7cp-cli: manual diagnostic tool. During early phases it mainly exercises the
-// transport bring-up against a live PLC / PLCSIM Advanced instance.
-//
-//   s7cp-cli connect <host> [port]     Check TLS and establish a session.
+// s7cp-cli: manual diagnostic tool for a live PLC or a PLCSIM Advanced instance.
+// Without arguments it lists its commands.
 
 #include <cstdio>
+#include <charconv>
+#include <string_view>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -90,7 +90,8 @@ int cmdBrowse(int argc, char** argv) {
     try {
         client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
         std::printf("Connected (sessionId=0x%08x). Symbols:\n", client.sessionId());
-        auto vars = client.browse();
+        bool truncated = false;
+        auto vars = client.browse(&truncated);
         if (vars.empty()) std::printf("  (none)\n");
         for (const auto& v : vars) {
             std::printf("  %-24s  area=0x%08x lid=", v.symbol.c_str(), v.relationId);
@@ -98,6 +99,9 @@ int cmdBrowse(int argc, char** argv) {
                 std::printf("%s%u", i ? "." : "", v.lids[i]);
             std::printf("  sdt=%u\n", v.softdataType);
         }
+        if (truncated)
+            std::fprintf(stderr, "The list is not complete: the PLC has too many symbols. "
+                                 "The others can still be read by name.\n");
         client.disconnect();
         return 0;
     } catch (const s7cp::S7cpException& e) {
@@ -121,8 +125,9 @@ int cmdRead(int argc, char** argv) {
         s7cp::Value v = client.read(symbol);
         std::printf("%s = ", symbol.c_str());
         switch (v.type) {
-            case s7cp::ValueType::Float:
-            case s7cp::ValueType::Double: std::printf("%g\n", v.d); break;
+            case s7cp::ValueType::Float:  std::printf("%.9g\n", v.d); break;
+            case s7cp::ValueType::Double: std::printf("%.17g\n", v.d); break;
+            case s7cp::ValueType::UInt64: std::printf("%llu\n", static_cast<unsigned long long>(v.i)); break;
             case s7cp::ValueType::String: std::printf("\"%s\"\n", v.s.c_str()); break;
             case s7cp::ValueType::Bool:   std::printf("%s\n", v.i ? "true" : "false"); break;
             default:                      std::printf("%lld\n", static_cast<long long>(v.i)); break;
@@ -142,18 +147,33 @@ int cmdWrite(int argc, char** argv) {
     }
     std::string host = argv[0];
     std::string symbol = argv[1];
-    // Carry integer, float and string interpretations; write() picks the one
-    // matching the tag's datatype.
-    s7cp::Value v;
-    v.i = std::atoll(argv[2]);
-    v.d = std::atof(argv[2]);
-    v.s = argv[2];
     uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::atoi(argv[3])) : 102;
 
     s7cp::Client client;
     try {
         client.connect(host, port, 5000, passwordEnv(), usernameEnv(), certificateEnv());
-        client.write(symbol, v);
+		s7cp::Value v;
+		using Type = s7cp::ValueType;
+		v.type = client.valueType(symbol);
+		const std::string_view text(argv[2]);
+		auto parse = [&](auto& dest)
+		{
+			const auto end = text.data() + text.size();
+			const auto result = std::from_chars(text.data(), end, dest);
+			if (result.ec != std::errc{} || result.ptr != end)
+				throw s7cp::S7cpException(s7cp::Error::Unsupported, "Invalid value for " + symbol);
+		};
+		if (v.type == Type::String) v.s = text;
+		else if (v.type == Type::Bool && (text == "true" || text == "false")) v.i = text == "true";
+		else if (v.type == Type::Float || v.type == Type::Double) parse(v.d);
+		else if (v.type == Type::UInt64)
+		{
+			uint64_t n;
+			parse(n);
+			v.i = static_cast<int64_t>(n);
+		}
+		else parse(v.i);
+		client.write(symbol, v);
         std::printf("%s written\n", symbol.c_str());
         client.disconnect();
         return 0;
@@ -202,7 +222,12 @@ int cmdTypeInfo(int argc, char** argv) {
         std::printf("type-info container: %zu bytes\n", raw.size());
         if (outfile) {
             std::FILE* f = std::fopen(outfile, "wb");
-            if (f) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+            bool written = f && std::fwrite(raw.data(), 1, raw.size(), f) == raw.size();
+            if (f && std::fclose(f) != 0) written = false;
+            if (!written) {
+                std::perror(outfile);
+                return 1;
+            }
             std::printf("written to %s\n", outfile);
         }
         client.disconnect();
@@ -220,8 +245,13 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: s7cp-cli <command> [args]\n"
                              "commands:\n"
-                             "  connect <host> [port]   bring up transport + TLS\n"
-                             "  listdb  <host> [port]   list datablocks (browse)\n");
+                             "  connect  <host> [port]                   bring up transport + TLS\n"
+                             "  listdb   <host> [port]                   list datablocks\n"
+                             "  browse   <host> [port]                   list symbols\n"
+                             "  read     <host> <symbol> [port]          read one symbol\n"
+                             "  write    <host> <symbol> <value> [port]  write one symbol\n"
+                             "  ping     <host> [port]                   show the protection level\n"
+                             "  typeinfo <host> [port] [outfile]         fetch the raw type information\n");
         return 2;
     }
     std::string cmd = argv[1];

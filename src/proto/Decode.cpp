@@ -4,9 +4,9 @@
 
 #include "proto/Decode.h"
 
-#include <algorithm>
 #include <cstring>
 
+#include "core/Hex.h"
 #include "core/Vlq.h"
 #include "proto/ObjectModel.h"
 #include "s7cp/Errors.h"
@@ -159,7 +159,7 @@ DecodedValue decodePayload(ByteReader& r, uint8_t datatype, int depth) {
             return decodeBlob(r);
         default:
             throw S7cpException(Error::Unsupported,
-                                "decodeValue: datatype 0x" + std::to_string(datatype) + " not supported");
+                                "decodeValue: datatype " + core::hex(datatype) + " not supported");
     }
     return v;
 }
@@ -176,14 +176,18 @@ DecodedValue decodeValueImpl(ByteReader& r, int depth) {
         // are not implemented.)
         if (datatype == dtype::Struct)
             throw S7cpException(Error::Unsupported, "decodeValue: array of Struct not supported");
+        // Null elements take no input, so nothing would limit their number.
+        if (datatype == dtype::Null)
+            throw S7cpException(Error::Unsupported, "decodeValue: array of Null not supported");
         DecodedValue v;
         v.datatype = datatype;
         v.flags = flags;
         uint32_t count = core::vlq::decodeU32(r);
-        // Every element consumes at least one byte, so cap the pre-allocation
-        // at the remaining input: a corrupt count must fail with ShortRead
-        // while decoding, not with a giant reserve.
-        v.elements.reserve(std::min<size_t>(count, r.remaining()));
+        // Every other element takes at least one byte. Refuse a corrupt count
+        // before memory is allocated for it.
+        if (count > r.remaining())
+            throw S7cpException(Error::ShortRead, "decodeValue: array longer than the message");
+        v.elements.reserve(count);
         for (uint32_t i = 0; i < count; ++i)
             v.elements.push_back(decodePayload(r, datatype, depth));
         return v;
@@ -197,7 +201,7 @@ DecodedValue decodeValueImpl(ByteReader& r, int depth) {
                 break;
             default:
                 throw S7cpException(Error::Unsupported,
-                    "decodeValue: sparse array of datatype 0x" + std::to_string(datatype) +
+                    "decodeValue: sparse array of datatype " + core::hex(datatype) +
                     " not supported");
         }
         DecodedValue v;
@@ -213,7 +217,7 @@ DecodedValue decodeValueImpl(ByteReader& r, int depth) {
     }
 
     throw S7cpException(Error::Unsupported,
-        "decodeValue: datatype flags 0x" + std::to_string(flags) + " not supported");
+        "decodeValue: datatype flags " + core::hex(flags) + " not supported");
 }
 
 } // namespace
@@ -262,7 +266,7 @@ void walkBody(ByteReader& r, const std::vector<uint8_t>& pdu, uint32_t attribute
         } else {
             // VartypeList / VarnameList / unknown: not expected in session setup.
             throw S7cpException(Error::Unsupported,
-                                "walkBody: element 0x" + std::to_string(tag) + " not supported");
+                                "walkBody: element " + core::hex(tag) + " not supported");
         }
     }
 }
@@ -288,7 +292,7 @@ void decodeObjectBody(ByteReader& r, DecodedObject& obj, int depth) {
             continue;
         } else {
             throw S7cpException(Error::Unsupported,
-                                "decodeObjectList: element 0x" + std::to_string(tag) + " not supported");
+                                "decodeObjectList: element " + core::hex(tag) + " not supported");
         }
     }
 }

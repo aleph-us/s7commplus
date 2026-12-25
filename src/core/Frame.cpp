@@ -91,6 +91,8 @@ bool Reassembler::feed(const uint8_t* data, size_t len, std::vector<uint8_t>& pd
         _accum.push_back(proto); // stream starts with the protocol-version byte
     }
 
+    if (_accum.size() + dataLen > kMaxMessage)
+        throw S7cpException(Error::ProtocolError, "S7comm+ message exceeds 64 MiB");
     _accum.insert(_accum.end(), data + 4, data + 4 + dataLen);
 
     // A TPDU that carried header(4) + data + trailer(4) completes the PDU, as

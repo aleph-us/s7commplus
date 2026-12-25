@@ -36,8 +36,34 @@ struct GetMultiVariablesResponse {
     std::map<uint32_t, DecodedValue> values;   ///< item number -> value
     std::map<uint32_t, uint64_t> errors;       ///< item number -> error
     bool hasError() const { return (returnValue & 0x4000000000000000ULL) != 0; }
+    /// False for an item without a value and without an error. The PLC then refused
+    /// the whole request, and `returnValue` says why.
+    bool answered(uint32_t item) const { return values.count(item) || errors.count(item); }
 };
 
 GetMultiVariablesResponse parseGetMultiVariablesResponse(const std::vector<uint8_t>& pdu);
+
+struct BlockRevision
+	/// PLC timestamps captured when resolving a data block's symbolic addresses.
+{
+	int64_t interfaceModified = 0;
+	int64_t lastLoaded = 0;
+
+	static void request(std::vector<ItemAddress>& addresses, uint32_t area);
+		/// Appends both timestamp attributes to a batch for this data block.
+
+	static BlockRevision decode(const GetMultiVariablesResponse& response, uint32_t first);
+		/// Reads two consecutive items starting at the one-based index first.
+
+	bool available() const
+		/// Returns true when both timestamps are present and usable.
+	{
+		return interfaceModified > 0 && lastLoaded > 0;
+	}
+
+	bool matches(const GetMultiVariablesResponse& response, uint32_t first) const;
+		/// Returns false on a change, missing attribute or invalid timestamp.
+};
+
 
 } // namespace s7cp::proto

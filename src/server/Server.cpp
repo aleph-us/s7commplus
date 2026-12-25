@@ -174,7 +174,7 @@ void variables(Model& model, uint16_t limit, const Request& req, ByteReader& r, 
 			const auto* start = r.cursor();
 			auto header = r;
 			const bool packedDTL = !header.u8() && header.u8() == dtype::Struct && header.u32() == dtlTypeId;
-			require((start[0] == 0 && start[1] <= dtype::LReal) || packedDTL ||
+			require((start[0] == 0 && start[1] <= dtype::Timespan) || packedDTL ||
 					(start[0] == dflags::Array && (start[1] == dtype::UInt || start[1] == dtype::USInt)));
 			decoded.push_back(decodeValue(r));
 			changes.emplace_back(start, r.cursor());
@@ -183,6 +183,13 @@ void variables(Model& model, uint16_t limit, const Request& req, ByteReader& r, 
 	}
 	qualifier(r);
 	const auto id = integrity(r, req);
+	if (const auto status = write ? 0 : model.refusal(Server::Query::Read))
+	{
+		req.reply(w, status);
+		w.u16(0); // no values and no errors
+		encodeU32(w, id);
+		return;
+	}
 	ByteWriter results;
 	ByteWriter errors;
 	{
@@ -284,6 +291,12 @@ void readCpu(const Server::Cpu& cpu, uint32_t session, const Request& req, ByteR
 	qualifier(r);
 	require(r.u16() == 1);
 	const auto id = integrity(r, req);
+	if (object == session && address == ids::EffectiveProtectionLevel && !cpu.protection)
+	{
+		req.reply(w, 0x4000000000000001ULL);
+		encodeU32(w, id);
+		return;
+	}
 	req.reply(w);
 	w.u8(0);
 	if (object == session && address == ids::EffectiveProtectionLevel)
@@ -346,6 +359,7 @@ public:
 	{
 		_cotp.accept();
 		auto plain = _cotp.recvTpdu();
+		while (plain.empty()) plain = _cotp.recvTpdu();
 		Bytes init;
 		require(_frames.feed(plain.data(), plain.size(), init));
 		ByteReader in(init);
@@ -357,7 +371,6 @@ public:
 			_cotp.sendTpdu(chunk);
 		transport::TlsChannel tls(_cotp, ctx);
 		tls.accept();
-		_socket.setReadTimeout(120000);
 
 		enum
 		{
@@ -372,7 +385,16 @@ public:
 			if (!_subscriptions.empty())
 			{
 				const int wait = deliver(tls);
-				if (_buffer.empty() && !tls.pending() && !_socket.readable(wait)) continue;
+				if (_buffer.empty())
+				{
+					_buffer = tls.decrypt();
+					if (_buffer.empty())
+					{
+						// Go back to deliver() in time, and after every packet: it may carry no request.
+						tls.feedOneTpdu(transport::Socket::Clock::now() + std::chrono::milliseconds(wait));
+						continue;
+					}
+				}
 			}
 			auto pdu = receive(tls);
 			ByteReader r(pdu);
@@ -428,7 +450,7 @@ public:
 						}
 					}
 					stream.last.resize(stream.cells.size());
-					req.reply(w);
+					req.reply(w, _model.refusal(Server::Query::Subscribe));
 					w.u8(1);
 					encodeU32(w, subscription.id);
 					break;
@@ -447,14 +469,18 @@ public:
 					r.skip(n + 1 - r.pos());
 					const auto id = decodeU32(r);
 					require(r.u32() == 0 && r.u8() == 0 && r.eof());
-					const bool unavailable = cycles && !_model.cpu.cycles;
-					req.reply(w, unavailable ? 0x4000000000000000ULL : 0);
+					const uint64_t status = cycles ? (_model.cpu.cycles ? 0 : 0x4000000000000000ULL)
+						: _model.refusal(db ? Server::Query::Blocks : Server::Query::Types);
+					req.reply(w, status);
 					w.u32(area);
 					encodeU32(w, req.seq + id);
-					if (!cycles)
+					if (status) break;
+					if (cycles) writeCycles(w, _model.cpu.cycles());
+					else
+					{
+						std::lock_guard lock(_model.mutex);
 						w.bytes(db ? _model.databases : _model.types);
-					else if (!unavailable)
-						writeCycles(w, _model.cpu.cycles());
+					}
 					break;
 				}
 				case func::GetMultiVariables:
@@ -607,6 +633,9 @@ private:
 
 	Bytes receive(transport::TlsChannel& tls)
 	{
+		// The largest item is a full WSTRING[16382]. It takes 32773 bytes, its
+		// address and a header for each chunk.
+		const size_t largest = (std::max)(size_t(1024 * 1024), _limit * size_t(36 * 1024));
 		Bytes pdu;
 		size_t total = 0;
 		for (;;)
@@ -615,7 +644,7 @@ private:
 				append(tls);
 			size_t n = 4u + (_buffer[2] << 8) + _buffer[3];
 			total += n;
-			require(total <= 1024 * 1024);
+			require(total <= largest);
 			while (_buffer.size() < n)
 				append(tls);
 			bool complete = _frames.feed(_buffer.data(), n, pdu);
@@ -626,7 +655,15 @@ private:
 
 	void append(transport::TlsChannel& tls)
 	{
-		auto bytes = tls.recv();
+		auto bytes = tls.decrypt();
+		while (bytes.empty())
+		{
+			// Only the wait for a packet may take long, not the packet itself.
+			if (!_socket.readable(Clock::now() + std::chrono::seconds(120)))
+				throw S7cpException(Error::Timeout, "idle session");
+			tls.feedOneTpdu();
+			bytes = tls.decrypt();
+		}
 		_buffer.insert(_buffer.end(), bytes.begin(), bytes.end());
 	}
 
@@ -752,6 +789,7 @@ void Server::bind(const std::vector<std::string>& names, Transfer transfer)
 
 uint8_t Server::type(const std::string& name) const
 {
+	std::lock_guard<std::mutex> lock(_impl->model.mutex);
 	return _impl->model.find(name).type;
 }
 
@@ -771,6 +809,25 @@ void Server::set(const std::string& name, const s7cp::Value& value)
 	auto& cell = _impl->model.find(name);
 	cell.set(value);
 	if (cell.transfer) _impl->model.exchange({&cell}, true);
+}
+
+
+void Server::load(const std::vector<Field>& dbs)
+{
+	Model program(dbs, _impl->limit);
+	auto& model = _impl->model;
+	std::lock_guard<std::mutex> lock(model.mutex);
+	model.unloaded.push_back(std::move(model.cells));
+	model.cells = std::move(program.cells);
+	model.symbols = std::move(program.symbols);
+	model.databases = std::move(program.databases);
+	model.types = std::move(program.types);
+}
+
+
+void Server::bindCheck(Check check)
+{
+	_impl->model.inspect = std::move(check);
 }
 
 

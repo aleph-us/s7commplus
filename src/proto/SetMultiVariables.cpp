@@ -68,7 +68,7 @@ std::vector<uint8_t> buildWriteVariables(uint16_t sequenceNumber, uint32_t sessi
     core::vlq::encodeU32(w, fieldCount);
 
     for (const auto& it : items) {
-        core::vlq::encodeU32(w, 0);              // SymbolCrc
+        core::vlq::encodeU32(w, 0); // No access-path CRC. The declaration checksum is unrelated.
         core::vlq::encodeU32(w, it.address.accessArea);
         core::vlq::encodeU32(w, static_cast<uint32_t>(it.address.lid.size()) + 1);
         core::vlq::encodeU32(w, it.address.accessSubArea);

@@ -19,13 +19,17 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <unordered_map>
 #include <set>
+#include <tuple>
 
 #include "core/ByteBuffer.h"
+#include "core/Hex.h"
 #include "proto/GetMultiVariables.h"
 #include "proto/Subscription.h"
 #include "proto/ObjectModel.h"
+#include "proto/TypeInfo.h"
 #include "proto/Value.h"
 #include "transport/Transport.h"
 
@@ -34,13 +38,6 @@ namespace s7cp {
 
 
 namespace {
-
-
-bool traceOn()
-{
-	static bool on = std::getenv("S7CP_TRACE") != nullptr;
-	return on;
-}
 
 
 CpuInfo identity(transport::Transport& session)
@@ -125,6 +122,12 @@ void CpuMonitor::disconnect() noexcept
 }
 
 
+void CpuMonitor::setTimeout(int timeoutMs)
+{
+	_impl->transport.setTimeout(timeoutMs);
+}
+
+
 CpuInfo CpuMonitor::cpuInfo() const
 {
 	return identity(_impl->transport);
@@ -151,19 +154,149 @@ uint32_t CpuMonitor::protectionLevel()
 
 struct Client::Impl
 {
+	using Clock = std::chrono::steady_clock;
+
+	struct Area
+		/// A data block or another memory area of the PLC.
+	{
+		std::string name;
+		uint32_t relationId;
+		uint32_t subArea;
+		uint32_t typeInfoRid;
+
+		VarInfo describe(proto::ExpandedVar&& var) const
+		{
+			VarInfo info;
+			info.symbol = name + var.name;
+			info.relationId = relationId;
+			info.accessSubArea = subArea;
+			info.lids = std::move(var.lids);
+			info.softdataType = var.softdatatype;
+			info.type = tag::valueType(var.softdatatype);
+			info.symbolCrc = var.symbolCrc;
+			info.dimensions = std::move(var.dimensions);
+			info.lowerBounds = std::move(var.lowerBounds);
+			return info;
+		}
+	};
+
+	struct Lookup
+		/// A variable, or the reason why the symbol cannot be read or written.
+	{
+		VarInfo info;
+		std::string problem;
+	};
+
 	transport::Transport transport;
 	// Cached address book: symbol resolution must not re-browse on every
 	// read/write (the type-info container can be hundreds of KB on a real PLC).
-	std::vector<VarInfo> addressBook;
-	// Symbol -> addressBook index, so multi-tag reads over a large program
-	// resolve in O(1) per symbol instead of a linear scan.
-	std::unordered_map<std::string, size_t> symbolIndex;
+	std::vector<Area> areas;
+	proto::TypeInfoBlocks types;
+	std::map<uint32_t, proto::BlockRevision> revisions;
 	bool addressBookValid = false;
+	Clock::time_point refreshed;
+	std::chrono::milliseconds refreshTime = std::chrono::minutes(10);
+	std::chrono::milliseconds writeTime = std::chrono::seconds(10);
+	std::map<std::string, Clock::time_point> refusedSince; // symbols that the PLC does not answer for
+	// The symbols in use. A program can have too many to expand them all.
+	std::unordered_map<std::string, Lookup> lookups;
 
-	const VarInfo* findSymbol(const std::string& symbol) const
+	const Lookup& lookup(const std::string& symbol)
 	{
-		auto it = symbolIndex.find(symbol);
-		return it == symbolIndex.end() ? nullptr : &addressBook[it->second];
+		const auto known = lookups.find(symbol);
+		if (known != lookups.end()) return known->second;
+
+		Lookup result;
+		size_t count = 0;
+		for (const auto& area: areas)
+		{
+			// Names can contain dots, so more than one area can begin the symbol.
+			const auto size = area.name.size();
+			if (symbol.size() <= size || symbol[size] != '.' || symbol.compare(0, size, area.name) != 0) continue;
+			for (auto& var: proto::findSymbol(types, area.typeInfoRid, symbol.substr(size)))
+			{
+				if (++count == 1) result.info = area.describe(std::move(var));
+			}
+		}
+		if (count != 1)
+		{
+			result.info = {};
+			result.problem = (count ? "ambiguous PLC symbol '" : "unknown symbol '") + symbol + "'";
+		}
+		else if (!result.info.dimensions.empty())
+			result.problem = "'" + symbol + "' is an array. Name one element";
+		return lookups.emplace(symbol, std::move(result)).first->second;
+	}
+
+	static bool passed(Clock::time_point since, std::chrono::milliseconds limit)
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since) >= limit;
+	}
+
+	bool expired(const std::string& symbol, std::chrono::milliseconds limit)
+		/// Returns true if the address book is older than the limit and nothing
+		/// shows whether the address of the symbol is still right.
+	{
+		if (!passed(refreshed, limit)) return false;
+		const auto& found = lookup(symbol);
+		return found.problem.empty() && !revisions.count(found.info.relationId);
+	}
+
+	void refused(const std::string& symbol)
+		/// A refusal that lasts can come from an address that is gone.
+	{
+		const auto since = refusedSince.emplace(symbol, Clock::now()).first->second;
+		if (passed(since, refreshTime)) addressBookValid = false;
+	}
+
+	void forget()
+		/// Drops all that is known of the program. The caller starts anew.
+	{
+		addressBookValid = false;
+		lookups.clear();
+	}
+
+	void reload(Client& client)
+		/// Loads the address book for a caller that has not asked for it. The
+		/// caller can have kept the names of array elements or a type, so it has
+		/// to learn if a variable that it uses has changed.
+	{
+		const auto known = lookups; // a load that fails leaves them for the next one
+		client.refresh();
+		const auto layout = [](const VarInfo& info)
+		{
+			return std::tie(info.relationId, info.accessSubArea, info.lids, info.softdataType, info.dimensions, info.lowerBounds);
+		};
+		for (const auto& [symbol, old]: known)
+		{
+			// A name that was unknown can have appeared.
+			if (old.info.symbol.empty() || layout(lookup(symbol).info) == layout(old.info)) continue;
+			throw S7cpException(Error::ProgramChanged, "'" + symbol + "' changed in the PLC program. No items read or written");
+		}
+	}
+
+	proto::GetMultiVariablesResponse readBeforeWrite(const std::string& symbol)
+		/// Reads a variable whose present value shows how to write it. Checks its
+		/// data block too, because an old address can belong to another variable.
+	{
+		const auto& info = lookup(symbol).info;
+		std::vector<proto::ItemAddress> addresses{{0, info.relationId, info.accessSubArea, info.lids}};
+		const auto revision = revisions.find(info.relationId);
+		if (revision != revisions.end()) proto::BlockRevision::request(addresses, info.relationId);
+		auto response = transport.readValues(addresses);
+		for (uint32_t item = 1; item <= addresses.size(); ++item)
+		{
+			if (response.answered(item)) continue;
+			refused(symbol);
+			throw S7cpException(Error::PlcError, "write: the PLC refused to read '" + symbol + "' (status " +
+				core::hex(response.returnValue) + ")");
+		}
+		if (revision != revisions.end() && !revision->second.matches(response, 2))
+		{
+			forget();
+			throw S7cpException(Error::ProgramChanged, "Data block changed before write. No items written");
+		}
+		return response;
 	}
 };
 
@@ -178,7 +311,7 @@ Client::~Client() = default;
 void Client::connect(const std::string& host, uint16_t port, int timeoutMs, const std::string& password,
 	const std::string& username, const std::string& certificateSha256)
 {
-	_impl->addressBookValid = false;
+	_impl->forget();
 	_impl->transport.connect(host, port, timeoutMs, password, username, certificateSha256);
 }
 
@@ -214,56 +347,63 @@ std::vector<uint8_t> Client::debugFetchTypeInfoContainer()
 }
 
 
-std::vector<VarInfo> Client::browse()
+std::vector<VarInfo> Client::browse(bool* truncated)
 {
-	auto dbs = _impl->transport.listDatablocks();
-	auto blocks = _impl->transport.browseTypeInfo();
-
+	refresh();
+	bool incomplete = false;
 	std::vector<VarInfo> out;
-	auto expandArea = [&](const std::string& name, uint32_t accessArea, uint32_t subArea, uint32_t typeInfoRid)
+	for (const auto& area: _impl->areas)
 	{
-		for (auto& ev: proto::expandSymbols(blocks, typeInfoRid))
-		{
-			VarInfo vi;
-			vi.symbol = name + ev.name;
-			vi.relationId = accessArea;
-			vi.accessSubArea = subArea;
-			vi.lids = std::move(ev.lids);
-			vi.softdataType = ev.softdatatype;
-			if (ev.softdatatype == proto::softdt::DTL) vi.type = ValueType::DTL;
-			if (ev.softdatatype == proto::softdt::DateAndTime) vi.type = ValueType::DateAndTime;
-			out.push_back(std::move(vi));
-		}
-	};
+		for (auto& var: proto::expandSymbols(_impl->types, area.typeInfoRid, proto::maxSymbols - out.size(), &incomplete))
+			out.push_back(area.describe(std::move(var)));
+	}
+	if (truncated) *truncated = incomplete;
+	return out;
+}
 
+
+void Client::refresh()
+{
+	_impl->addressBookValid = false;
+	const auto dbs = _impl->transport.listDatablocks(&_impl->revisions);
+	_impl->types = _impl->transport.browseTypeInfo();
+	_impl->lookups.clear();
+	_impl->areas.clear();
+	namespace ids = proto::ids;
 	for (const auto& db: dbs)
-		expandArea(db.name, db.relationId, proto::ids::DB_ValueActual, db.typeInfoRelId);
+		_impl->areas.push_back({db.name, db.relationId, ids::DB_ValueActual, db.typeInfoRelId});
 
 	// The process-image, timer and counter areas are not datablocks: they are
 	// native objects addressed by a fixed RID, with their own type-info RIDs in
 	// the same container. Mirrors the manual AddBlockNode calls in Browser.
-	namespace ids = proto::ids;
-	expandArea("IArea", ids::NativeObjectsTheIAreaRid, ids::ControllerArea_ValueActual, 0x90010000);
-	expandArea("QArea", ids::NativeObjectsTheQAreaRid, ids::ControllerArea_ValueActual, 0x90020000);
-	expandArea("MArea", ids::NativeObjectsTheMAreaRid, ids::ControllerArea_ValueActual, 0x90030000);
-	expandArea("S7Timers", ids::NativeObjectsTheS7TimersRid, ids::ControllerArea_ValueActual, 0x90050000);
-	expandArea("S7Counters", ids::NativeObjectsTheS7CountersRid, ids::ControllerArea_ValueActual, 0x90060000);
-
-	// A browse() call always refreshes the cache used by read/write.
-	_impl->addressBook = out;
-	_impl->symbolIndex.clear();
-	_impl->symbolIndex.reserve(out.size());
-	for (size_t i = 0; i < _impl->addressBook.size(); ++i)
+	auto add = [this](const char* name, uint32_t relationId, uint32_t typeInfoRid)
 	{
-		// emplace keeps the first entry on a duplicate name (e.g. two blocks
-		// with the same name): later ones are unreachable by symbol, so at
-		// least make the shadowing visible.
-		if (!_impl->symbolIndex.emplace(_impl->addressBook[i].symbol, i).second && traceOn())
-			std::fprintf(stderr, "[s7cp] browse: duplicate symbol '%s' (first entry wins)\n",
-				_impl->addressBook[i].symbol.c_str());
-	}
+		_impl->areas.push_back({name, relationId, ids::ControllerArea_ValueActual, typeInfoRid});
+	};
+	add("IArea", ids::NativeObjectsTheIAreaRid, ids::IAreaTypeInfoRid);
+	add("QArea", ids::NativeObjectsTheQAreaRid, ids::QAreaTypeInfoRid);
+	add("MArea", ids::NativeObjectsTheMAreaRid, ids::MAreaTypeInfoRid);
+	add("S7Timers", ids::NativeObjectsTheS7TimersRid, ids::S7TimersTypeInfoRid);
+	add("S7Counters", ids::NativeObjectsTheS7CountersRid, ids::S7CountersTypeInfoRid);
+	_impl->refreshed = Impl::Clock::now();
+	_impl->refusedSince.clear();
 	_impl->addressBookValid = true;
-	return out;
+}
+
+
+VarInfo Client::find(const std::string& symbol)
+{
+	if (!_impl->addressBookValid) _impl->reload(*this);
+	const auto& found = _impl->lookup(symbol);
+	if (found.info.symbol.empty()) throw S7cpException(Error::Unsupported, found.problem);
+	return found.info;
+}
+
+
+void Client::setRefreshTime(std::chrono::milliseconds time, std::chrono::milliseconds write)
+{
+	_impl->refreshTime = time;
+	_impl->writeTime = write;
 }
 
 
@@ -337,15 +477,16 @@ uint32_t Client::subscribe(const std::vector<std::string>& symbols, uint16_t cyc
 {
 	if (symbols.empty() || !cycleMs || symbols.size() > proto::maxReferences)
 		throw S7cpException(Error::Unsupported, "Expected 1 to 1024 symbols and a nonzero cycle time");
-	if (!_impl->addressBookValid) browse();
+	if (!_impl->addressBookValid) _impl->reload(*this);
 	std::set<std::string> unique;
 	std::vector<VarInfo> tags;
 	for (const auto& symbol: symbols)
 	{
-		const auto* info = _impl->findSymbol(symbol);
-		if (!info || !unique.insert(symbol).second)
-			throw S7cpException(Error::Unsupported, "Unknown or duplicate subscription symbol: " + symbol);
-		tags.push_back(*info);
+		const auto& found = _impl->lookup(symbol);
+		if (!found.problem.empty()) throw S7cpException(Error::Unsupported, "subscribe: " + found.problem);
+		if (!unique.insert(symbol).second)
+			throw S7cpException(Error::Unsupported, "subscribe: duplicate symbol '" + symbol + "'");
+		tags.push_back(found.info);
 	}
 	return _impl->transport.subscribe(std::move(tags), cycleMs);
 }
@@ -396,34 +537,64 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 	if (symbols.empty()) return out;
 	// Resolve symbols against the cached address book (built on first use).
 	// Unknown symbols get their error here and are left out of the request.
-	if (!_impl->addressBookValid) browse();
+	if (!_impl->addressBookValid || std::any_of(symbols.begin(), symbols.end(),
+		[this](const auto& name) { return _impl->expired(name, _impl->refreshTime); })) _impl->reload(*this);
 	std::vector<proto::ItemAddress> addresses;
+	std::set<uint32_t> areas;
 	std::vector<uint32_t> softTypes; // per request item, to interpret String/WString
 	std::vector<size_t> positions;	 // request item -> index in symbols
 	for (size_t k = 0; k < symbols.size(); ++k)
 	{
-		const VarInfo* found = _impl->findSymbol(symbols[k]);
-		if (!found)
+		const auto& [info, problem] = _impl->lookup(symbols[k]);
+		if (!problem.empty())
 		{
 			out[k].error = static_cast<int>(Error::Unsupported);
-			out[k].message = "read: unknown symbol '" + symbols[k] + "'";
+			out[k].message = "read: " + problem;
 			continue;
 		}
 		proto::ItemAddress adr;
-		adr.accessArea = found->relationId;
-		adr.accessSubArea = found->accessSubArea;
-		adr.lid = found->lids;
+		adr.accessArea = info.relationId;
+		adr.accessSubArea = info.accessSubArea;
+		adr.lid = info.lids;
+		if (_impl->revisions.count(info.relationId)) areas.insert(info.relationId);
 		addresses.push_back(adr);
-		softTypes.push_back(found->softdataType);
+		softTypes.push_back(info.softdataType);
 		positions.push_back(k);
 	}
 	if (addresses.empty()) return out;
 
-	proto::GetMultiVariablesResponse resp = _impl->transport.readValues(addresses);
-	for (uint32_t i = 1; i <= addresses.size(); ++i)
+	// Append the markers after the values so the last chunk also checks the
+	// program. Do not expose any values from a batch spanning a download.
+	for (auto area: areas) proto::BlockRevision::request(addresses, area);
+	const auto resp = _impl->transport.readValues(addresses);
+	auto offset = static_cast<uint32_t>(positions.size() + 1);
+	std::set<uint32_t> refused;
+	for (auto area: areas)
+	{
+		if (!resp.answered(offset) || !resp.answered(offset + 1)) refused.insert(area);
+		else if (!_impl->revisions.at(area).matches(resp, offset))
+		{
+			_impl->forget();
+			throw S7cpException(Error::ProgramChanged, "Data block changed during read. Discarded the batch");
+		}
+		offset += 2;
+	}
+	for (uint32_t i = 1; i <= positions.size(); ++i)
 	{
 		ReadResult& result = out[positions[i - 1]];
+		result.request = (i - 1)/_impl->transport.tagsPerRead();
 		const std::string& symbol = symbols[positions[i - 1]];
+		const auto area = addresses[i - 1].accessArea;
+		// Without the timestamps, a value can come from an old address.
+		if (!resp.answered(i) || refused.count(area))
+		{
+			_impl->refused(symbol);
+			result.refused = true;
+			result.error = static_cast<int>(Error::PlcError);
+			result.message = "read: the PLC refused the request for '" + symbol + "' (status " + core::hex(resp.returnValue) + ")";
+			continue;
+		}
+		_impl->refusedSince.erase(symbol);
 		auto it = resp.values.find(i);
 		if (it == resp.values.end())
 		{
@@ -448,14 +619,20 @@ std::vector<ReadResult> Client::readEach(const std::vector<std::string>& symbols
 
 
 static void encodeStringWrite(
-	transport::Transport& transport, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw);
+	const proto::GetMultiVariablesResponse& resp, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw);
 
 uint32_t Client::softDatatype(const std::string& symbol)
 {
-	if (!_impl->addressBookValid) browse();
-	const auto* var = _impl->findSymbol(symbol);
-	if (!var) throw S7cpException(Error::Unsupported, "unknown symbol '" + symbol + "'");
-	return var->softdataType;
+	if (!_impl->addressBookValid) _impl->reload(*this);
+	const auto& [info, problem] = _impl->lookup(symbol);
+	if (!problem.empty()) throw S7cpException(Error::Unsupported, problem);
+	return info.softdataType;
+}
+
+
+ValueType Client::valueType(const std::string& symbol)
+{
+	return tag::valueType(softDatatype(symbol));
 }
 
 
@@ -468,73 +645,91 @@ void Client::write(const std::string& symbol, const Value& value)
 void Client::write(const std::vector<WriteRequest>& requests)
 {
 	if (requests.empty()) return;
-	if (!_impl->addressBookValid) browse();
+	// A write to an old address changes another variable, so the limit is short.
+	const auto limit = (std::min)(_impl->refreshTime, _impl->writeTime);
+	if (!_impl->addressBookValid || std::any_of(requests.begin(), requests.end(),
+		[&](const auto& item) { return _impl->expired(item.symbol, limit); })) _impl->reload(*this);
 	std::vector<proto::WriteItem> items;
+	std::map<uint32_t, proto::BlockRevision> revisions;
 	items.reserve(requests.size());
 	for (const auto& [symbol, value]: requests)
 	{
-		const VarInfo* found = _impl->findSymbol(symbol);
-		if (!found) throw S7cpException(Error::Unsupported, "write: unknown symbol '" + symbol + "'");
+		const auto& [info, problem] = _impl->lookup(symbol);
+		if (!problem.empty()) throw S7cpException(Error::Unsupported, "write: " + problem);
 
+		tag::validateWrite(value, info.softdataType);
 		proto::WriteItem item;
-		item.address.accessArea = found->relationId;
-		item.address.accessSubArea = found->accessSubArea;
-		item.address.lid = found->lids;
+		item.address.accessArea = info.relationId;
+		item.address.accessSubArea = info.accessSubArea;
+		item.address.lid = info.lids;
+		const auto revision = _impl->revisions.find(info.relationId);
+		if (revision != _impl->revisions.end()) revisions.insert(*revision);
 
 		core::ByteWriter vw;
 		if ((value.type == ValueType::DTL || value.type == ValueType::DateAndTime) &&
-			!tag::isCalendar(found->softdataType))
+			!tag::isCalendar(info.softdataType))
 			throw S7cpException(Error::Unsupported, "write: calendar value for non-calendar symbol '" + symbol + "'");
-		if (tag::isCalendar(found->softdataType))
+		if (tag::isCalendar(info.softdataType))
 		{
 			uint64_t stamp = 0;
-			if (found->softdataType == proto::softdt::DTL)
+			if (info.softdataType == proto::softdt::DTL)
 			{
-				const auto response = _impl->transport.readValues({{0, found->relationId, found->accessSubArea, found->lids}});
+				const auto response = _impl->readBeforeWrite(symbol);
 				const auto it = response.values.find(1);
 				if (it == response.values.end() || !it->second.packed ||
 					it->second.structId != proto::dtlTypeId || it->second.blob.size() != 12)
-					throw S7cpException(Error::PlcError, "write: missing DTL interface for '" + symbol + "'");
+					throw S7cpException(Error::PlcError, "write: missing DTL interface for '" + symbol +
+						"' (status " + core::hex(response.returnValue) + ")");
 				stamp = it->second.packedInterfaceTimestamp;
 			}
-			tag::encodeCalendar(vw, value, found->softdataType, stamp);
+			tag::encodeCalendar(vw, value, info.softdataType, stamp);
 		}
-		else if (tag::isStringSdt(found->softdataType))
+		else if (tag::isStringSdt(info.softdataType))
 		{
-			encodeStringWrite(_impl->transport, *found, value.s, vw);
+			encodeStringWrite(_impl->readBeforeWrite(symbol), info, value.s, vw);
 		}
 		else
 		{
-			const uint8_t datatype = proto::softDatatypeToDatatype(found->softdataType);
+			const uint8_t datatype = proto::softDatatypeToDatatype(info.softdataType);
 			if (datatype == 0)
 				throw S7cpException(
-					Error::Unsupported, "write: unsupported soft datatype " + std::to_string(found->softdataType));
+					Error::Unsupported, "write: unsupported soft datatype " + std::to_string(info.softdataType));
 			proto::encodeScalar(vw, datatype, value.i, value.d);
 		}
 		item.value = vw.data();
 		items.push_back(std::move(item));
 	}
-	_impl->transport.writeValues(items);
+	try
+	{
+		_impl->transport.writeValues(items, revisions);
+	}
+	catch (const transport::RequestRefused&)
+	{
+		for (const auto& item: requests) _impl->refused(item.symbol);
+		throw;
+	}
+	catch (const S7cpException& exc)
+	{
+		if (exc.error() == Error::ProgramChanged) _impl->forget();
+		throw;
+	}
+	for (const auto& item: requests) _impl->refusedSince.erase(item.symbol);
 }
 
 
 static void encodeStringWrite(
-	transport::Transport& transport, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw)
+	const proto::GetMultiVariablesResponse& resp, const VarInfo& var, const std::string& utf8, core::ByteWriter& vw)
 {
 	// String/WString tags live on the wire as a char array with a two-element
 	// [max, current] length header. The declared max length is not part of the
-	// browse data, so read the tag once and take it from element 0 - writing
+	// browse data, so take it from element 0 of the present value - writing
 	// more than the declared capacity would be rejected (or truncated) by the
 	// PLC. The array forms mirror PlcTagString/PlcTagWString.GetWriteValue.
-	proto::ItemAddress adr;
-	adr.accessArea = var.relationId;
-	adr.accessSubArea = var.accessSubArea;
-	adr.lid = var.lids;
-	proto::GetMultiVariablesResponse resp = transport.readValues({adr});
 	auto it = resp.values.find(1);
 	if (it == resp.values.end() || it->second.flags == 0 || it->second.elements.size() < 2)
 		throw S7cpException(
-			Error::PlcError, "write: could not read '" + var.symbol + "' to determine the string capacity");
+			Error::PlcError, "write: could not read '" + var.symbol + "' to determine the string capacity (status " +
+			core::hex(resp.returnValue) + ")");
 	const uint64_t maxLen = static_cast<uint64_t>(it->second.elements[0].i);
 	if (maxLen > (var.softdataType == proto::softdt::WString ? 65535u : 255u))
 		throw S7cpException(Error::PlcError, "write: invalid string capacity for '" + var.symbol + "'");

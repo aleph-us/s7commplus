@@ -24,6 +24,12 @@
 namespace s7cp::tag {
 
 
+ValueType valueType(uint32_t sdt);
+	/// Returns the required write payload type.
+
+void validateWrite(const Value& value, uint32_t sdt);
+	/// Rejects type and range mismatches before encoding a write.
+
 bool isCalendar(uint32_t sdt);
 	/// Returns true for DATE_AND_TIME and DTL.
 

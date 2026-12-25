@@ -52,9 +52,11 @@ struct Model
 {
 	explicit Model(const std::vector<Field>& dbs, uint16_t limit);
 	Server::Cpu cpu;
+	Server::Check inspect;
 	Bytes databases;
 	Bytes types;
 	std::map<Address, Cell> cells;
+	std::list<std::map<Address, Cell>> unloaded; // subscriptions still point to these
 	uint64_t nextAlarm = 0;
 	std::deque<Bytes> alarms;
 	std::map<std::string, Cell*> symbols;
@@ -62,6 +64,7 @@ struct Model
 	void exchange(const std::vector<Cell*>& requested, bool write);
 	mutable std::mutex mutex;
 	Cell& find(const std::string& name);
+	uint64_t refusal(Server::Query query) const;
 };
 
 

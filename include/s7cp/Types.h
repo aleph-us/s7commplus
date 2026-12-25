@@ -108,7 +108,19 @@ struct VarInfo
 		/// Siemens data type identifier.
 
 	ValueType type = ValueType::Null;
-		/// Type of the decoded value.
+		/// Type of the decoded value. Null if the Siemens data type has no known
+		/// one, for example Counter and Timer.
+
+	uint32_t symbolCrc = 0;
+		/// Checksum of the declaration. The PLC requires a different checksum
+		/// for an access path. Never copy this value into a read or write.
+
+	std::vector<int> dimensions;
+		/// Number of elements in each dimension, outermost first. Set only by
+		/// Client::find(), for the name of an array.
+
+	std::vector<int> lowerBounds;
+		/// First index of each dimension, in the same order.
 };
 
 
@@ -123,6 +135,15 @@ struct ReadResult
 
 	std::string message;
 		/// Description of the failure, if any.
+
+	bool refused = false;
+		/// True if the PLC refused the whole request, not only this symbol. The
+		/// address of the symbol can still be right.
+
+	uint32_t request = 0;
+		/// Which request of the call has read the symbol, counted from 0, as the
+		/// PLC limits the symbols of a request. The values of one request are of
+		/// the same moment.
 };
 
 

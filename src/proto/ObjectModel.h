@@ -100,6 +100,8 @@ constexpr uint32_t NativeObjectsThePLCProgramRid = 3;
 constexpr uint32_t ObjectRoot = 201;
 constexpr uint32_t SystemLimits = 1037;   ///< sub-area of ObjectRoot; LID 1000/1001 = max tags per read/write
 constexpr uint32_t ObjectVariableTypeName = 233;
+constexpr uint32_t BlockInterfaceModified = 2543;
+constexpr uint32_t BlockLastLoaded = 8067;
 constexpr uint32_t GetNewRIDOnServer = 211;
 constexpr uint32_t ClassSubscriptions = 255;
 constexpr uint32_t ClassServerSessionContainer = 284;
@@ -152,6 +154,12 @@ constexpr uint32_t NativeObjectsTheQAreaRid = 81;
 constexpr uint32_t NativeObjectsTheMAreaRid = 82;
 constexpr uint32_t NativeObjectsTheS7CountersRid = 83;
 constexpr uint32_t NativeObjectsTheS7TimersRid = 84;
+// Type-info RIDs of these areas.
+constexpr uint32_t IAreaTypeInfoRid = 0x90010000;
+constexpr uint32_t QAreaTypeInfoRid = 0x90020000;
+constexpr uint32_t MAreaTypeInfoRid = 0x90030000;
+constexpr uint32_t S7TimersTypeInfoRid = 0x90050000;
+constexpr uint32_t S7CountersTypeInfoRid = 0x90060000;
 constexpr uint32_t ClassOMSTypeInfoContainer = 534;
 constexpr uint32_t ObjectOMSTypeInfoContainer = 537;
 } // namespace ids

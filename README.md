@@ -60,6 +60,58 @@ the new AES-CBC method (firmware V3.1 and newer) are selected automatically
 from the firmware the PLC reports. A user name selects the login with user
 management (firmware V3.1 and newer).
 
+## Address caching and program downloads
+
+The client keeps the declaration checksum from the type information for
+inspection. The access-path checksum has a different meaning. Reads and
+writes leave that field at zero.
+
+The first read, write or `find()` loads the address book. `refresh()` loads
+it again. `browse()` does the same and also lists the variables, at most
+100,000 of them. The size of the PLC program does not limit reads, writes and
+`find()`.
+
+With the address book, the client records each data block's interface
+modification and load timestamps. A read includes both attributes for each
+referenced block, split according to the PLC's request limit. If either
+timestamp changes or becomes unreadable, the client discards the batch,
+invalidates its address book and reports `Error::ProgramChanged`. A subsequent
+read or write rebuilds the address book. If the PLC refuses a whole request,
+the results have `refused` set and the message holds the status of the PLC.
+The address book stays valid then. It is loaded again when the PLC refuses the
+reads of a variable for 10 minutes, also those before a write, because an old
+address can be the reason.
+
+Loading the address book fails with `Error::PlcError` if the PLC refuses to
+read the timestamps of a data block. Without them, the client would not notice
+the next download.
+
+Inputs, outputs, bit memory, timers and counters have no such timestamps. The
+PLC may not have them for a data block either. The client cannot see when a
+download moves one of these variables. It loads the address book again before
+
+- a read of such a variable, when the address book is 10 minutes old or older.
+- a write of such a variable, when the address book is 10 seconds old or older.
+
+Until then, after a download, a read can return the value of another variable
+and a write can change another variable. `setRefreshTime()` changes these times.
+
+After a lasting refusal and when the address book is too old, the client loads
+it without being asked. If a variable in use has another address, type or array
+bounds then, or is gone, the access fails with `Error::ProgramChanged` before
+anything is read or written. The next access uses the new address book. After
+this error, look up the arrays in use again: the names of their elements depend
+on the bounds.
+
+Writes check the referenced blocks before sending any values and check the
+affected blocks again before each later chunk. The client never replays a
+failed write. Earlier chunks can already have taken effect.
+
+**Suspend writes during program downloads.** The PLC handles the check and
+the write as separate requests. A download between them can escape detection.
+After downloading, call `refresh()`, check the new layout and recreate any
+subscriptions. The timestamp checks cover polling and writes only.
+
 ## CPU information, cycle times, mode and clock
 
 `s7cp::Client` reads the order number, firmware and station name with
@@ -99,11 +151,13 @@ tests/data/plc/    TIA Portal sources of the test programs
 `s7cp-cli` connects to a PLC and runs one command:
 
 ```sh
-s7cp-cli connect <plc>
-s7cp-cli listdb <plc>
-s7cp-cli browse <plc>
-s7cp-cli read <plc> <symbol>
-s7cp-cli ping <plc>
+s7cp-cli connect <plc> [port]
+s7cp-cli listdb <plc> [port]
+s7cp-cli browse <plc> [port]
+s7cp-cli read <plc> <symbol> [port]
+s7cp-cli write <plc> <symbol> <value> [port]
+s7cp-cli ping <plc> [port]
+s7cp-cli typeinfo <plc> [port] [outfile]
 ```
 
 Set `S7CP_CERT_SHA256` to the SHA-256 fingerprint of the PLC leaf
@@ -163,9 +217,14 @@ between samples can be missed. Each change includes a value or an individual
 read error. Alarm deliveries include transition, identifiers, state and
 available localized texts. Alarm acknowledgement is outside this API.
 
-The wait returns false on idle timeout. Transport failures throw. Calls on
-one session must be serialized. Replies to ordinary reads and writes can
-arrive interleaved with notifications, which are queued until consumed.
+The wait returns false on idle timeout, also when a delivery has come only in
+part. The next call goes on with it. Transport failures throw. The wait pings
+the PLC when nothing has arrived from it for six times the connection timeout
+(30 s by default), and throws if it does not answer. A wait of 0 never pings,
+so a loop that only polls must call `ping()` itself.
+
+Calls on one session must be serialized. Replies to ordinary reads and writes
+can arrive interleaved with notifications, which are queued until consumed.
 Consume deliveries regularly to renew credits. The client limits a session
 to 16 subscriptions, 1024 symbols per subscription and a pending queue of
 256 deliveries or 8 MiB. The PLC may impose lower limits. Reconnect and

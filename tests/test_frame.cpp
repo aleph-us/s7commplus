@@ -101,6 +101,41 @@ TEST_CASE(frame_truncated_system_event_throws) {
     CHECK(threw);
 }
 
+TEST_CASE(frame_opcode_of_the_pdu_in_progress) {
+    frame::Reassembler reasm;
+    std::vector<uint8_t> pdu;
+    const std::vector<uint8_t> part = {0x72, 0x02, 0x00, 0x02, 0x33, 0xaa};
+    const std::vector<uint8_t> trailer = {0x72, 0x02, 0x00, 0x00};
+    CHECK_EQ(reasm.opcode(), uint8_t(0));
+    CHECK(!reasm.feed(part.data(), part.size(), pdu));
+    CHECK_EQ(reasm.opcode(), uint8_t(0x33));
+    CHECK(reasm.feed(trailer.data(), trailer.size(), pdu));
+    CHECK_EQ(reasm.opcode(), uint8_t(0));
+}
+
+TEST_CASE(frame_endless_pdu_throws) {
+    // A PDU whose trailer never comes must not fill the memory.
+    frame::Reassembler reasm;
+    std::vector<uint8_t> pdu;
+    std::vector<uint8_t> part(4 + 0xffff);
+    part[0] = 0x72;
+    part[1] = 0x02;
+    part[2] = part[3] = 0xff;
+    size_t size = 0;
+    bool threw = false;
+    while (!threw && size <= frame::kMaxMessage) {
+        try {
+            CHECK(!reasm.feed(part.data(), part.size(), pdu));
+            size += 0xffff;
+        } catch (const s7cp::S7cpException& e) {
+            threw = e.error() == s7cp::Error::ProtocolError;
+            if (!threw) throw;
+        }
+    }
+    CHECK(threw);
+    CHECK(size > frame::kMaxMessage / 2);
+}
+
 TEST_CASE(frame_fragmented_roundtrip) {
     // Payload larger than maxChunk forces multiple header+data chunks with the
     // trailer only in the last; the reassembler must stitch them back.

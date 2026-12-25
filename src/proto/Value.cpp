@@ -3,6 +3,7 @@
 
 #include <cstring>
 
+#include "core/Hex.h"
 #include "s7cp/Errors.h"
 
 namespace s7cp::proto {
@@ -62,7 +63,7 @@ void encodeScalar(core::ByteWriter& w, uint8_t datatype, int64_t i, double d) {
         }
         default:
             throw S7cpException(Error::Unsupported,
-                "encodeScalar: datatype 0x" + std::to_string(datatype) + " not supported");
+                "encodeScalar: datatype " + core::hex(datatype) + " not supported");
     }
 }
 

@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <regex>
+#include <utility>
 
 #include "core/ByteBuffer.h"
+#include "core/Hex.h"
 #include "proto/CreateObject.h"
 #include "proto/Constants.h"
 #include "proto/Decode.h"
@@ -41,9 +43,12 @@ void Transport::verifyResponse(const char* what, uint16_t requestSeq,
     // A sequence-number mismatch means the session is out of sync (hard
     // error); an integrity mismatch is logged but tolerated.
     if (responseSeq != requestSeq)
+    {
+        abortSession();
         throw S7cpException(Error::ProtocolError,
             std::string(what) + ": response sequence number " + std::to_string(responseSeq) +
             " does not match request " + std::to_string(requestSeq));
+    }
     if (checkIntegrity) {
         uint32_t expected = static_cast<uint32_t>(requestSeq) + requestIntegrityId;
         if (responseIntegrityId != expected)
@@ -77,16 +82,15 @@ std::string extractVersionString(const std::vector<uint8_t>& bytes) {
     return best;
 }
 
-// Decide legacy vs new legitimation from the firmware version in the PAOM
-// string. Returns true for the new method.
-// `useNew` is left at the caller's default when the string can't be parsed.
-// Firmware below the secure-communication minimum throws.
+} // namespace
+
 bool selectNewLegitimation(const std::string& versionStr, bool& parsed) {
     // ^ vendor ; order-number(with 3-digit device code after a 1 or 7) ; V/S major.minor
-    std::regex re(R"(^[^;]*;[^;]*[17]\s?(\d{3}).*;[VS](\d{1,2})\.(\d+)$)",
+    std::regex re(R"(^[^;]*;[^;]*[17]\s?(\d{3}).*;[VS](\d{1,2})\.(\d{1,3})$)",
                   std::regex::icase);
     std::smatch m;
-    parsed = std::regex_match(versionStr, m, re);
+    // std::regex can overflow the stack with a very long text.
+    parsed = versionStr.size() <= 256 && std::regex_match(versionStr, m, re);
     if (!parsed) return false;
 
     char series = m[1].str()[0];
@@ -113,13 +117,15 @@ bool selectNewLegitimation(const std::string& versionStr, bool& parsed) {
     }
 }
 
-} // namespace
-
 void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
-                        const std::string& password, const std::string& username, const std::string& certificateSha256) {
+                        const std::string& password, const std::string& username, const std::string& certificateSha256)
+try
+{
     // Make reconnect safe: tear down any previous session state first.
     if (isConnected() || _tls)
         close();
+    if (timeoutMs < 1 || (password.empty() && !username.empty()))
+        throw S7cpException(Error::Unsupported, "Expected a positive timeout and a password for a named user");
     _sock.setReadTimeout(timeoutMs);
     _sock.connect(host, port, timeoutMs);
     TRACE("TCP connected to %s:%u", host.c_str(), port);
@@ -252,9 +258,15 @@ void Transport::connect(const std::string& host, uint16_t port, int timeoutMs,
     // Step 8: learn the PLC's per-request tag limits (CommRessources.ReadMax);
     // read/write requests are chunked against them.
     readSystemLimits();
+    _sock.endConnect();
+}
+catch (...)
+{
+    close();
+    throw;
 }
 
-void Transport::readSystemLimits() noexcept {
+void Transport::readSystemLimits() {
     try {
         proto::ItemAddress readMax;
         readMax.accessArea = proto::ids::ObjectRoot;
@@ -277,41 +289,52 @@ void Transport::readSystemLimits() noexcept {
         pick(1, _tagsPerReadMax);
         pick(2, _tagsPerWriteMax);
         TRACE("system limits: %u tags/read, %u tags/write", _tagsPerReadMax, _tagsPerWriteMax);
-    } catch (...) {
+    } catch (const S7cpException& e) {
+        if (!isConnected() || e.error() != Error::PlcError) throw;
         TRACE("SystemLimits read failed; keeping defaults (%u/%u)",
               _tagsPerReadMax, _tagsPerWriteMax);
     }
 }
 
-void Transport::deleteSession() noexcept {
+void Transport::deleteSession(int waitMs) noexcept {
     // Best effort: free the session slot on the PLC (the pool is limited; a
     // client that only drops TCP leaks a slot until the PLC times it out).
     // Deleting the own session: the response has no integrity id and reports a
     // non-fatal error, both ignored.
     if (!_tls || _sessionId == 0) return;
+    // A failure below calls abortSession(), which must not come back here.
+    const uint32_t id = std::exchange(_sessionId, 0);
     try {
         uint32_t integrityId = ++_integrityIdSet; // DeleteObject is Set-family
         uint16_t seq = nextSequenceNumber();
         const uint8_t v2 = static_cast<uint8_t>(frame::Version::V2);
-        sendPdu(v2, proto::buildDeleteObject(seq, _sessionId, integrityId, _sessionId));
+        _sock.endConnect(); // its deadline may have passed
+        _sock.setReadTimeout(std::min<int>(_sock.readTimeout(), waitMs));
+        sendPdu(v2, proto::buildDeleteObject(seq, id, integrityId, id));
         TRACE("DeleteObject(session) sent (seq=%u)", seq);
+        if (waitMs == 0) return;
         std::vector<uint8_t> pdu = recvPdu();
         proto::parseDeleteObjectResponse(pdu, /*withIntegrityId=*/false);
-        TRACE("session 0x%08x deleted on PLC", _sessionId);
+        TRACE("session 0x%08x deleted on PLC", id);
     } catch (...) {
         TRACE("DeleteObject(session) failed (ignored)");
     }
-    _sessionId = 0;
 }
 
 void Transport::close() noexcept {
-    deleteSession();
+    deleteSession(500);
+    abortSession();
+}
+
+void Transport::abortSession() noexcept {
+    deleteSession(0);
     _tls.reset();
     _cotp.reset();
     _sock.close();
     // Reset all per-session state so the next connect() starts clean.
     _reasm = core::frame::Reassembler{};
     _rxBuf.clear();
+    _maxChunk = 960;
     _container = 0;
     _nextRelation = 0x7fffc001;
     _subscriptions.clear();
@@ -335,7 +358,7 @@ uint16_t Transport::nextSequenceNumber() {
     return _sequenceNumber;
 }
 
-std::vector<proto::DatablockEntry> Transport::listDatablocks() {
+std::vector<proto::DatablockEntry> Transport::exploreDatablocks() {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     // Explore is a Get-family function: increment the Get-integrity counter.
     uint32_t integrityId = ++_integrityId;
@@ -348,9 +371,58 @@ std::vector<proto::DatablockEntry> Transport::listDatablocks() {
     proto::ExploreResponse resp = proto::parseListDatablocksResponse(pdu);
     verifyResponse("Explore(list datablocks)", seq, integrityId,
                    resp.sequenceNumber, resp.integrityId, true);
-    if (resp.hasError())
-        throw S7cpException(Error::PlcError, "Explore(list datablocks) reported an error");
+    if (resp.hasError() || (resp.returnValue != 0 && resp.datablocks.empty()))
+        throw S7cpException(Error::PlcError, "The PLC refused to list the data blocks (status " +
+            core::hex(resp.returnValue) + ")");
     TRACE("found %zu datablock(s)", resp.datablocks.size());
+    return std::move(resp.datablocks);
+}
+
+std::map<uint32_t, proto::BlockRevision> Transport::readRevisions(
+        const std::vector<proto::DatablockEntry>& blocks) {
+    std::vector<proto::ItemAddress> stamps;
+    for (const auto& db : blocks)
+        if (db.number != 0) proto::BlockRevision::request(stamps, db.relationId);
+    const proto::GetMultiVariablesResponse resp = readValues(stamps);
+
+    std::map<uint32_t, proto::BlockRevision> revisions;
+    uint32_t item = 1;
+    for (const auto& db : blocks) {
+        if (db.number == 0) continue;
+        // An error says that the block has no such timestamp. No answer says nothing,
+        // and then a later download of the block would not be noticed.
+        if (!resp.answered(item) || !resp.answered(item + 1))
+            throw S7cpException(Error::PlcError, "The PLC refused to read the timestamps of the data blocks (status " +
+                core::hex(resp.returnValue) + ")");
+        const auto stamp = proto::BlockRevision::decode(resp, item);
+        if (stamp.available()) revisions.emplace(db.relationId, stamp);
+        item += 2;
+    }
+    return revisions;
+}
+
+std::vector<proto::DatablockEntry> Transport::listDatablocks(
+        std::map<uint32_t, proto::BlockRevision>* revisions) {
+    std::vector<proto::DatablockEntry> blocks = exploreDatablocks();
+    if (revisions) {
+        // Read the names again after the change markers. If they are the same, the
+        // markers belong to them, and every later download changes a marker.
+        const auto names = [](const std::vector<proto::DatablockEntry>& list) {
+            std::map<uint32_t, std::string> result;
+            for (const auto& db : list) result.emplace(db.relationId, db.name);
+            return result;
+        };
+        for (int attempt = 1;; ++attempt) {
+            *revisions = readRevisions(blocks);
+            std::vector<proto::DatablockEntry> again = exploreDatablocks();
+            const bool same = names(again) == names(blocks);
+            blocks = std::move(again);
+            if (same) break;
+            if (attempt == 5)
+                throw S7cpException(Error::ProgramChanged,
+                    "The data blocks changed during the browse. Browse again after the download");
+        }
+    }
 
     // For each DB read LID 1 to obtain its type-info RID (needed to browse the
     // block's variables; for instance DBs this differs from the DB RID). All
@@ -358,27 +430,40 @@ std::vector<proto::DatablockEntry> Transport::listDatablocks() {
     // against the PLC's per-request limit), like GetListOfDatablocks.
     std::vector<proto::ItemAddress> lidReads;
     std::vector<size_t> lidTarget;
-    for (size_t i = 0; i < resp.datablocks.size(); ++i) {
-        if (resp.datablocks[i].number == 0) continue;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].number == 0) continue;
         proto::ItemAddress adr;
-        adr.accessArea = resp.datablocks[i].relationId;
+        adr.accessArea = blocks[i].relationId;
         adr.accessSubArea = proto::ids::DB_ValueActual;
         adr.lid = {1};
         lidReads.push_back(adr);
         lidTarget.push_back(i);
     }
-    if (!lidReads.empty()) {
-        proto::GetMultiVariablesResponse rd = readValues(lidReads);
-        for (size_t j = 0; j < lidTarget.size(); ++j) {
-            auto it = rd.values.find(static_cast<uint32_t>(j + 1));
-            if (it != rd.values.end() && it->second.datatype == proto::dtype::RID)
-                resp.datablocks[lidTarget[j]].typeInfoRelId = static_cast<uint32_t>(it->second.i);
-        }
+    const proto::GetMultiVariablesResponse rd = readValues(lidReads);
+    for (size_t j = 0; j < lidTarget.size(); ++j) {
+        const auto item = static_cast<uint32_t>(j + 1);
+        if (!rd.answered(item))
+            throw S7cpException(Error::PlcError, "The PLC refused to read the types of the data blocks (status " +
+                core::hex(rd.returnValue) + ")");
+        const auto it = rd.values.find(item);
+        if (it != rd.values.end() && it->second.datatype == proto::dtype::RID)
+            blocks[lidTarget[j]].typeInfoRelId = static_cast<uint32_t>(it->second.i);
     }
-    return resp.datablocks;
+
+    // While a download replaces a block, the block has no timestamps. If they are
+    // there now, its type can be older than they are. Without them, nothing would
+    // notice the next download.
+    if (revisions && revisions->size() < lidReads.size()) {
+        for (const auto& entry : readRevisions(blocks))
+            if (!revisions->count(entry.first))
+                throw S7cpException(Error::PlcError,
+                    "The timestamps of a data block appeared during the browse. Browse again after the download");
+    }
+    return blocks;
 }
 
-void Transport::writeValues(const std::vector<proto::WriteItem>& items) {
+void Transport::writeValues(const std::vector<proto::WriteItem>& items,
+                            const std::map<uint32_t, proto::BlockRevision>& revisions) {
     if (!_tls) throw S7cpException(Error::NotConnected, "session not open");
     // Chunk against the PLC's per-request write limit (WriteValues does the
     // same against TagsPerWriteRequestMax).
@@ -387,6 +472,31 @@ void Transport::writeValues(const std::vector<proto::WriteItem>& items) {
         size_t count = std::min<size_t>(items.size() - start, _tagsPerWriteMax);
         std::vector<proto::WriteItem> chunk(items.begin() + static_cast<ptrdiff_t>(start),
                                             items.begin() + static_cast<ptrdiff_t>(start + count));
+        // Validate the whole batch before the first write. Recheck the affected
+        // blocks before later chunks. Never retry a write after a layout change.
+        std::vector<proto::ItemAddress> checks;
+        std::map<uint32_t, uint32_t> offsets;
+        for (const auto& item: start == 0 ? items : chunk)
+        {
+            const auto area = item.address.accessArea;
+            if (revisions.count(area) && offsets.emplace(area, static_cast<uint32_t>(checks.size() + 1)).second)
+                proto::BlockRevision::request(checks, area);
+        }
+        if (!checks.empty())
+        {
+            const auto response = readValues(checks);
+            for (const auto& [area, offset]: offsets)
+            {
+                if (revisions.at(area).matches(response, offset)) continue;
+                if (!response.answered(offset) || !response.answered(offset + 1))
+                    throw RequestRefused(
+                        "The PLC refused to read the timestamps of a data block before a write (status " +
+                        core::hex(response.returnValue) + ")" + (start == 0 ? "" : ". Earlier chunks were written"));
+                throw S7cpException(Error::ProgramChanged, start == 0 ?
+                    "Data block changed before write. No items written" :
+                    "Data block changed between writes. Earlier chunks were written");
+            }
+        }
         // SetMultiVariables is a Set-family function: use the Set-integrity counter.
         uint32_t integrityId = ++_integrityIdSet;
         uint16_t seq = nextSequenceNumber();
@@ -503,6 +613,18 @@ proto::SetVariableResponse Transport::setAttribute(uint32_t object, uint32_t add
     return resp;
 }
 
+std::vector<uint8_t> legacyLogin(const std::string& password, const std::vector<uint8_t>& challenge) {
+    std::vector<uint8_t> response =
+        crypto::sha1(std::vector<uint8_t>(password.begin(), password.end()));
+    if (response.size() != challenge.size())
+        throw S7cpException(Error::AccessDenied,
+            "legitimation: challenge length " + std::to_string(challenge.size()) +
+            " != sha1 length " + std::to_string(response.size()));
+    for (size_t i = 0; i < response.size(); ++i)
+        response[i] ^= challenge[i];
+    return response;
+}
+
 void Transport::legitimateLegacy(const std::string& password) {
     // 1. Read the challenge (a USInt array) from ServerSessionRequest.
     proto::GetVarSubstreamedResponse ch = readSubstreamed(proto::ids::ServerSessionRequest);
@@ -513,14 +635,7 @@ void Transport::legitimateLegacy(const std::string& password) {
     TRACE("legitimation challenge received (%zu bytes)", challenge.size());
 
     // 2. challengeResponse = sha1(password) XOR challenge (equal lengths).
-    std::vector<uint8_t> response =
-        crypto::sha1(std::vector<uint8_t>(password.begin(), password.end()));
-    if (response.size() != challenge.size())
-        throw S7cpException(Error::AccessDenied,
-            "legitimation: challenge length " + std::to_string(challenge.size()) +
-            " != sha1 length " + std::to_string(response.size()));
-    for (size_t i = 0; i < response.size(); ++i)
-        response[i] ^= challenge[i];
+    std::vector<uint8_t> response = legacyLogin(password, challenge);
 
     // 3. Write the response to ServerSessionResponse as a USInt array.
     core::ByteWriter vw;
@@ -533,31 +648,20 @@ void Transport::legitimateLegacy(const std::string& password) {
     TRACE("legitimation (legacy) succeeded");
 }
 
-void Transport::legitimateNew(const std::string& password, const std::string& username) {
+std::vector<uint8_t> newLogin(const std::string& password, const std::string& username,
+                              const std::vector<uint8_t>& challenge, std::vector<uint8_t>& secret) {
     namespace ids = proto::ids;
 
-    // 1. Read the challenge (its first 16 bytes become the AES IV).
-    proto::GetVarSubstreamedResponse ch = readSubstreamed(ids::ServerSessionRequest);
-    std::vector<uint8_t> challenge;
-    challenge.reserve(ch.value.elements.size());
-    for (const auto& e : ch.value.elements)
-        challenge.push_back(static_cast<uint8_t>(e.i));
-    if (challenge.size() < 16)
-        throw S7cpException(Error::AccessDenied, "legitimation: challenge too short for IV");
-    TRACE("legitimation challenge received (%zu bytes)", challenge.size());
-
-    // 2. Key = SHA-256 of the OMS exporter secret; IV = challenge[0:16]. The
+    // 1. Key = SHA-256 of the OMS exporter secret; IV = challenge[0:16]. The
     //    secret is rolled (replaced by the key) after each use, so a repeated
     //    legitimation derives a fresh key.
-    if (_omsSecret.size() != 32) {
-        std::array<uint8_t, 32> secret = exporterSecret();
-        _omsSecret.assign(secret.begin(), secret.end());
-    }
-    std::vector<uint8_t> key = crypto::sha256(_omsSecret);
-    _omsSecret = key;
+    if (challenge.size() < 16)
+        throw S7cpException(Error::AccessDenied, "legitimation: challenge too short for IV");
+    std::vector<uint8_t> key = crypto::sha256(secret);
+    secret = key;
     std::vector<uint8_t> iv(challenge.begin(), challenge.begin() + 16);
 
-    // 3. Build the credential payload struct. With a username it is a "new"
+    // 2. Build the credential payload struct. With a username it is a "new"
     //    login (plaintext password); without, a "legacy"-type payload carrying
     //    sha1(password) - both AES-encrypted below.
     constexpr uint32_t kTypeLegacy = 1, kTypeNew = 2;
@@ -583,8 +687,28 @@ void Transport::legitimateNew(const std::string& password, const std::string& us
     proto::encodeBlob(pw, pwBytes);
     pw.u8(0); // struct terminator
 
-    // 4. AES-256-CBC encrypt and write the blob to Legitimate.
-    std::vector<uint8_t> encrypted = crypto::aes256CbcEncrypt(pw.data(), key, iv);
+    return crypto::aes256CbcEncrypt(pw.data(), key, iv);
+}
+
+void Transport::legitimateNew(const std::string& password, const std::string& username) {
+    namespace ids = proto::ids;
+
+    // 1. Read the challenge (its first 16 bytes become the AES IV).
+    proto::GetVarSubstreamedResponse ch = readSubstreamed(ids::ServerSessionRequest);
+    std::vector<uint8_t> challenge;
+    challenge.reserve(ch.value.elements.size());
+    for (const auto& e : ch.value.elements)
+        challenge.push_back(static_cast<uint8_t>(e.i));
+    TRACE("legitimation challenge received (%zu bytes)", challenge.size());
+
+    // 2. Encrypt the credentials. The first key comes from the OMS exporter secret.
+    if (_omsSecret.size() != 32) {
+        std::array<uint8_t, 32> secret = exporterSecret();
+        _omsSecret.assign(secret.begin(), secret.end());
+    }
+    std::vector<uint8_t> encrypted = newLogin(password, username, challenge, _omsSecret);
+
+    // 3. Write the blob to Legitimate.
     core::ByteWriter vw;
     proto::encodeBlob(vw, encrypted);
     proto::SetVariableResponse sv = setVariable(ids::Legitimate, vw.data());
@@ -606,8 +730,16 @@ std::vector<uint8_t> Transport::fetchTypeInfoContainerRaw() {
     return pdu;
 }
 
-std::vector<proto::TypeInfoBlock> Transport::browseTypeInfo() {
-    return proto::parseTypeInfoContainer(fetchTypeInfoContainerRaw());
+proto::TypeInfoBlocks Transport::browseTypeInfo() {
+    proto::TypeInfoResponse resp = proto::parseTypeInfoContainer(fetchTypeInfoContainerRaw());
+    // The request took the latest numbers of the session.
+    verifyResponse("Explore(type-info container)", _sequenceNumber, _integrityId,
+                   resp.sequenceNumber, resp.integrityId, true);
+    // Every other status comes without type information.
+    if (resp.returnValue != 0)
+        throw S7cpException(Error::PlcError, "The PLC refused to send the type information (status " +
+            core::hex(resp.returnValue) + ")");
+    return std::move(resp.blocks);
 }
 
 proto::GetMultiVariablesResponse Transport::readValuesChunk(
@@ -639,8 +771,10 @@ proto::GetMultiVariablesResponse Transport::readValues(
         return readValuesChunk(addresses);
 
     // Chunk against the PLC's per-request read limit and merge, keeping item
-    // numbers 1-based over the whole address list.
+    // numbers 1-based over the whole address list. The status of the first
+    // refused chunk counts, or else the first one that is not 0.
     proto::GetMultiVariablesResponse merged;
+    bool refused = false;
     size_t start = 0;
     while (start < addresses.size()) {
         size_t count = std::min<size_t>(addresses.size() - start, _tagsPerReadMax);
@@ -649,7 +783,10 @@ proto::GetMultiVariablesResponse Transport::readValues(
         proto::GetMultiVariablesResponse resp = readValuesChunk(chunk);
         merged.sequenceNumber = resp.sequenceNumber;
         merged.integrityId = resp.integrityId;
-        merged.returnValue |= resp.returnValue;
+        bool complete = true;
+        for (uint32_t item = 1; item <= count && complete; ++item) complete = resp.answered(item);
+        if (!refused && (!complete || merged.returnValue == 0)) merged.returnValue = resp.returnValue;
+        refused = refused || !complete;
         for (auto& [item, value] : resp.values)
             merged.values[static_cast<uint32_t>(start) + item] = std::move(value);
         for (const auto& [item, err] : resp.errors)
@@ -668,14 +805,21 @@ void Transport::sendPlainPdu(uint8_t protocolVersion, const std::vector<uint8_t>
 
 std::vector<uint8_t> Transport::recvPlainPdu() {
     std::vector<uint8_t> pdu;
+    size_t remaining = 1024 * 1024;
     for (;;) {
         std::vector<uint8_t> tpdu = _cotp->recvTpdu();
+        if (tpdu.empty()) continue;
+        if (tpdu.size() > remaining)
+            throw S7cpException(Error::ProtocolError, "Initial response exceeds 1 MiB");
+        remaining -= tpdu.size();
         if (_reasm.feed(tpdu.data(), tpdu.size(), pdu))
             return pdu;
     }
 }
 
-void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload) {
+void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& payload)
+try
+{
     if (!_tls) throw S7cpException(Error::NotConnected, "TLS not active");
     // Send each S7comm+ chunk as its own TLS record / COTP TPDU (one SSL_write
     // per chunk). A single write of the whole stream would coalesce all TLS
@@ -683,6 +827,11 @@ void Transport::sendPdu(uint8_t protocolVersion, const std::vector<uint8_t>& pay
     for (const auto& chunk :
          frame::serializeChunks(static_cast<frame::Version>(protocolVersion), payload, _maxChunk))
         _tls->send(chunk);
+}
+catch (...)
+{
+    abortSession();
+    throw;
 }
 
 uint32_t Transport::subscribe(std::vector<VarInfo> tags, uint16_t cycleMs)
@@ -694,9 +843,19 @@ uint32_t Transport::subscribe(std::vector<VarInfo> tags, uint16_t cycleMs)
 	sendPdu(2, proto::createSubscription(seq, _sessionId, _container, ++_integrityIdSet,
 		_nextRelation++, tags, cycleMs));
 	const auto response = proto::parseCreateObjectResponse(recvPdu());
-	if (response.sequenceNumber != seq) throw S7cpException(Error::SessionError, "Wrong subscription response");
+	if (response.sequenceNumber != seq)
+	{
+		abortSession();
+		throw S7cpException(Error::SessionError, "Wrong subscription response");
+	}
+	if (response.returnValue && response.sessionId())
+	{
+		// The PLC may have kept the object. Report the rejection, unless the delete ended the session.
+		try { deleteObject(response.sessionId()); }
+		catch (const S7cpException&) { if (!isConnected()) throw; }
+	}
 	if (response.returnValue || !response.sessionId())
-		throw S7cpException(Error::PlcError, "Subscription rejected by PLC (" + std::to_string(response.returnValue) + ")");
+		throw S7cpException(Error::PlcError, "Subscription rejected by PLC (status " + core::hex(response.returnValue) + ")");
 	const auto id = response.objectIds.front();
 	if (!_subscriptions.emplace(id, Subscription{std::move(tags)}).second)
 		throw S7cpException(Error::SessionError, "Duplicate subscription identifier");
@@ -719,9 +878,8 @@ uint32_t notificationId(const std::vector<uint8_t>& pdu)
 } // namespace
 
 
-void Transport::unsubscribe(uint32_t id)
+void Transport::deleteObject(uint32_t id)
 {
-	if (!_subscriptions.count(id)) throw S7cpException(Error::Unsupported, "Unknown subscription");
 	const auto seq = nextSequenceNumber();
 	const auto integrity = ++_integrityIdSet;
 	sendPdu(2, proto::buildDeleteObject(seq, _sessionId, integrity, id));
@@ -729,6 +887,13 @@ void Transport::unsubscribe(uint32_t id)
 	verifyResponse("DeleteObject(subscription)", seq, integrity, response.sequenceNumber, response.integrityId, true);
 	if (response.hasError() || response.deleteObjectId != id)
 		throw S7cpException(Error::PlcError, "PLC did not delete subscription");
+}
+
+
+void Transport::unsubscribe(uint32_t id)
+{
+	if (!_subscriptions.count(id)) throw S7cpException(Error::Unsupported, "Unknown subscription");
+	deleteObject(id);
 	_subscriptions.erase(id);
 	std::erase_if(_pending, [&](const auto& pdu)
 	{
@@ -744,50 +909,75 @@ bool Transport::waitNotification(Notification& result, int timeoutMs)
 	if (!_sessionId) throw S7cpException(Error::NotConnected, "No open session");
 	if (_subscriptions.empty() || timeoutMs < 0)
 		throw S7cpException(Error::Unsupported, "Expected an active subscription and nonnegative timeout");
-	std::vector<uint8_t> pdu;
-	if (_pending.empty())
+	using std::chrono::milliseconds;
+	const auto caller = Socket::Clock::now() + milliseconds(timeoutMs);
+	const auto idle = [this] { return _sock.heard() + kIdleTimeouts*milliseconds(_sock.readTimeout()); };
+	for (;;)
 	{
-		pdu = receive(timeoutMs);
-		if (pdu.empty()) return false;
-	}
-	else
-	{
-		pdu = std::move(_pending.front());
-		_pending.pop_front();
-		_queuedBytes -= pdu.size();
-	}
-	const auto id = notificationId(pdu);
-	const auto it = _subscriptions.find(id);
-	if (it == _subscriptions.end()) throw S7cpException(Error::ProtocolError, "Unrecognized subscription");
-	auto& state = it->second;
-	uint8_t tick = 0;
-	auto next = proto::parseNotification(pdu, state.tags, tick);
-	next.gap = state.received && next.sequence != state.sequence + 1;
-	state.sequence = next.sequence;
-	state.received = true;
+		std::vector<uint8_t> pdu;
+		if (_pending.empty())
+		{
+			// A wait of 0 has to return at once, so it never pings.
+			auto end = timeoutMs ? (std::min)(caller, idle()) : caller;
+			pdu = receive(end, false);
+			if (pdu.empty())
+			{
+				const auto now = Socket::Clock::now();
+				if (timeoutMs && now >= idle())
+				{
+					// Any answer shows that the PLC is alive, also one that reports an error.
+					try { readSubstreamed(proto::ids::EffectiveProtectionLevel); }
+					catch (const S7cpException&) { if (!isConnected()) throw; }
+				}
+				else if (now >= caller) return false;
+				continue;
+			}
+		}
+		else
+		{
+			pdu = std::move(_pending.front());
+			_pending.pop_front();
+			_queuedBytes -= pdu.size();
+		}
+		const auto id = notificationId(pdu);
+		const auto it = _subscriptions.find(id);
+		// The PLC can still send for a subscription that was rejected or deleted.
+		if (it == _subscriptions.end()) continue;
+		auto& state = it->second;
+		uint8_t tick = 0;
+		auto next = proto::parseNotification(pdu, state.tags, tick);
+		next.gap = state.received && next.sequence != state.sequence + 1;
+		state.sequence = next.sequence;
+		state.received = true;
 
-	// Renew while the previous credit window still has one delivery left.
-	// Credit ticks wrap modulo 255, independently of the sequence number.
-	if ((state.limit + 255 - tick) % 255 <= 1)
-	{
-		const auto limit = static_cast<uint8_t>((state.limit + 5) % 255);
-		ByteWriter credit;
-		proto::encodeScalar(credit, proto::dtype::Int, limit, 0);
-		sendPdu(2, proto::buildSetVariable(nextSequenceNumber(), _sessionId, id, ++_integrityIdSet,
-			proto::creditLimitId, credit.data(), false));
-		state.limit = limit;
+		// Renew while the previous credit window still has one delivery left.
+		// Credit ticks wrap modulo 255, independently of the sequence number.
+		if ((state.limit + 255 - tick) % 255 <= 1)
+		{
+			const auto limit = static_cast<uint8_t>((state.limit + 5) % 255);
+			ByteWriter credit;
+			proto::encodeScalar(credit, proto::dtype::Int, limit, 0);
+			sendPdu(2, proto::buildSetVariable(nextSequenceNumber(), _sessionId, id, ++_integrityIdSet,
+				proto::creditLimitId, credit.data(), false));
+			state.limit = limit;
+		}
+		// An empty delivery only shows that the PLC is alive.
+		if (next.changes.empty() && next.alarms.empty() && !next.gap) continue;
+		result = std::move(next);
+		return true;
 	}
-	result = std::move(next);
-	return true;
 }
 
 
 
 std::vector<uint8_t> Transport::recvPdu()
+try
 {
+	auto end = _sock.limit();
 	for (;;)
 	{
-		auto pdu = receive(-1);
+		auto pdu = receive(end, true);
+		if (pdu.empty()) throw S7cpException(Error::Timeout, "Response timeout");
 		if (pdu.size() < 2 || pdu[1] != proto::opcode::Notification) return pdu;
 		if (_pending.size() >= 256 || _queuedBytes + pdu.size() > 8 * 1024 * 1024)
 			throw S7cpException(Error::SessionError, "Notification queue full. Reconnect and resubscribe.");
@@ -795,16 +985,20 @@ std::vector<uint8_t> Transport::recvPdu()
 		_pending.push_back(std::move(pdu));
 	}
 }
-
-
-std::vector<uint8_t> Transport::receive(int timeoutMs)
+catch (...)
 {
-    using namespace std::chrono;
-    const auto end = steady_clock::now() + milliseconds(timeoutMs);
+    abortSession();
+    throw;
+}
+
+
+std::vector<uint8_t> Transport::receive(Socket::Clock::time_point& end, bool request)
+try
+{
     if (!_tls) throw S7cpException(Error::NotConnected, "TLS not active");
     // The decrypted TLS payload is a byte stream of self-describing S7comm+
     // chunks (0x72|ver|len(2)|data[len]); the trailer is a chunk with len 0.
-    // Chunk boundaries need not align with TLS records or recv() returns, so
+    // Chunk boundaries need not align with TLS records or decrypt() returns, so
     // leftover bytes persist in _rxBuf across calls and a chunk that is only
     // partially received simply waits for the next TLS record.
     std::vector<uint8_t> pdu;
@@ -819,6 +1013,8 @@ std::vector<uint8_t> Transport::receive(int timeoutMs)
             complete = _reasm.feed(_rxBuf.data() + off, chunk, pdu);
             off += chunk;
             if (complete) break;
+            // An answer that keeps coming has not timed out. Deliveries do not count.
+            if (request && _reasm.opcode() != proto::opcode::Notification) end = _sock.limit();
         }
         _rxBuf.erase(_rxBuf.begin(), _rxBuf.begin() + static_cast<ptrdiff_t>(off));
         if (complete) {
@@ -842,14 +1038,25 @@ std::vector<uint8_t> Transport::receive(int timeoutMs)
             }
             return pdu;
         }
-        if (timeoutMs >= 0 && !_tls->pending())
-        {
-            const auto left = std::max<int64_t>(0, ceil<milliseconds>(end - steady_clock::now()).count());
-            if (!_sock.readable(static_cast<int>(left))) return {};
+        std::vector<uint8_t> plain = _tls->decrypt();
+        if (!plain.empty()) {
+            _rxBuf.insert(_rxBuf.end(), plain.begin(), plain.end());
+            continue;
         }
-        std::vector<uint8_t> plain = _tls->recv();
-        _rxBuf.insert(_rxBuf.end(), plain.begin(), plain.end());
+        // readable() finds data even after `end`. Packets without a part of the
+        // answer must not extend a request.
+        if (request && Socket::Clock::now() >= end) return {};
+        if (!_sock.readable(end)) return {};
+        // The rest of a packet can come after the end of a request, but not of a wait.
+        const bool data = _tls->feedOneTpdu(request ? _sock.limit() : end);
+        // A wait whose time is up takes what has arrived, but does not follow empty packets.
+        if (!data && Socket::Clock::now() >= end) return {};
     }
+}
+catch (...)
+{
+    abortSession();
+    throw;
 }
 
 } // namespace s7cp::transport

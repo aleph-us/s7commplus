@@ -13,6 +13,7 @@
 
 #include "TestHarness.h"
 
+#include "proto/ObjectModel.h"
 #include "proto/TypeInfo.h"
 
 using namespace s7cp::proto;
@@ -56,6 +57,13 @@ const std::vector<uint8_t> kTypeInfoContainerResponse = {
 constexpr uint8_t kInt = 5;
 constexpr uint8_t kBool = 1;
 
+constexpr uint32_t kBlockA = 0x92000001;
+constexpr uint32_t kBlockB = 0x92000abc;
+
+TypeInfoBlocks sampleBlocks() {
+    return parseTypeInfoContainer(kTypeInfoContainerResponse).blocks;
+}
+
 void checkVar(const std::vector<ExpandedVar>& vars, size_t i, const char* name,
               std::vector<uint32_t> lids, uint8_t sdt) {
     if (i >= vars.size()) {
@@ -74,41 +82,48 @@ void checkVar(const std::vector<ExpandedVar>& vars, size_t i, const char* name,
 } // namespace
 
 TEST_CASE(typeinfo_container_parse_blocks) {
-    auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
-    CHECK_EQ(blocks.size(), size_t(2));
-    CHECK_EQ(blocks[0].relationId, uint32_t(0x92000001));
-    CHECK_EQ(blocks[0].variables.size(), size_t(5));
-    CHECK_EQ(blocks[1].relationId, uint32_t(0x92000abc));
-    CHECK_EQ(blocks[1].variables.size(), size_t(2));
+    const auto resp = parseTypeInfoContainer(kTypeInfoContainerResponse);
+    CHECK_EQ(resp.sequenceNumber, uint16_t(7));
+    CHECK_EQ(resp.integrityId, uint32_t(3));
+    CHECK_EQ(resp.returnValue, uint64_t(0));
+    CHECK_EQ(resp.blocks.size(), size_t(2));
+    const auto& a = resp.blocks.at(kBlockA);
+    const auto& b = resp.blocks.at(kBlockB);
+    CHECK_EQ(a.relationId, kBlockA);
+    CHECK_EQ(a.variables.size(), size_t(5));
+    CHECK_EQ(b.relationId, kBlockB);
+    CHECK_EQ(b.variables.size(), size_t(2));
 
-    const auto& arr = blocks[0].variables[2];
+    const auto& arr = a.variables[2];
     CHECK_EQ(arr.name, std::string("arr"));
     CHECK(arr.offset.is1Dim());
     CHECK(!arr.offset.hasRelation());
     CHECK_EQ(arr.offset.arrayLowerBounds, int32_t(1));
     CHECK_EQ(arr.offset.arrayElementCount, uint32_t(3));
 
-    const auto& s = blocks[0].variables[1];
+    const auto& s = a.variables[1];
     CHECK(s.offset.hasRelation());
-    CHECK_EQ(s.offset.relationId, uint32_t(0x92000abc));
+    CHECK_EQ(s.offset.relationId, kBlockB);
 }
 
 TEST_CASE(typeinfo_exposes_DTL_and_members)
 {
-	auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
-	blocks[0].variables[1].softdatatype = 67;
-	blocks[0].variables[1].offset.relationId = 0x02000043;
-	blocks[1].relationId = 0x02000043;
-	const auto vars = expandSymbols(blocks, 0x92000001);
+	auto blocks = sampleBlocks();
+	auto& s = blocks.at(kBlockA).variables[1];
+	s.softdatatype = softdt::DTL;
+	s.offset.relationId = dtlTypeId;
+	blocks[dtlTypeId] = blocks.at(kBlockB);
+	const auto vars = expandSymbols(blocks, kBlockA);
 	checkVar(vars, 1, ".s", {10}, 67);
 	checkVar(vars, 2, ".s.m1", {10, 1}, kInt);
 	checkVar(vars, 3, ".s.m2", {10, 2}, kBool);
+	checkVar(findSymbol(blocks, kBlockA, ".s"), 0, ".s", {10}, 67);
+	checkVar(findSymbol(blocks, kBlockA, ".s.m2"), 0, ".s.m2", {10, 2}, kBool);
 }
 
 
 TEST_CASE(typeinfo_expand_nested_symbols) {
-    auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
-    auto vars = expandSymbols(blocks, 0x92000001);
+    auto vars = expandSymbols(sampleBlocks(), kBlockA);
 
     // Expansion order follows the vartype list, depth-first.
     size_t i = 0;
@@ -136,9 +151,9 @@ TEST_CASE(typeinfo_expand_nested_symbols) {
 TEST_CASE(typeinfo_expand_missing_relation_is_leaf) {
     // A struct whose type-info block is absent stays a leaf symbol (packed
     // system types are then read as one value).
-    auto blocks = parseTypeInfoContainer(kTypeInfoContainerResponse);
-    blocks.erase(blocks.begin() + 1); // drop block B
-    auto vars = expandSymbols(blocks, 0x92000001);
+    auto blocks = sampleBlocks();
+    blocks.erase(kBlockB);
+    auto vars = expandSymbols(blocks, kBlockA);
 
     size_t i = 0;
     checkVar(vars, i++, ".x", {9}, kInt);
@@ -153,4 +168,78 @@ TEST_CASE(typeinfo_expand_missing_relation_is_leaf) {
     checkVar(vars, i++, ".sa[0]", {40, 0, 1}, 67);
     checkVar(vars, i++, ".sa[1]", {40, 1, 1}, 67);
     CHECK_EQ(vars.size(), i);
+}
+
+TEST_CASE(typeinfo_finds_each_listed_symbol) {
+    auto blocks = sampleBlocks();
+    // Array[0..1, -1..1] of Bool. The ids of a row are padded to a whole byte.
+    TypeInfoVariable flags{"flags", 50, softdt::BBool, {}, 0};
+    flags.offset.kind = OffsetInfo::ArrayMDim;
+    flags.offset.arrayElementCount = 6;
+    flags.offset.mdimArrayLowerBounds[0] = -1;
+    flags.offset.mdimArrayElementCount[0] = 3;
+    flags.offset.mdimArrayElementCount[1] = 2;
+    blocks.at(kBlockA).variables.push_back(flags);
+
+    const auto vars = expandSymbols(blocks, kBlockA);
+    CHECK_EQ(vars.size(), size_t(20));
+    checkVar(vars, 19, ".flags[1,1]", {50, 10}, softdt::BBool);
+    for (const auto& var : vars) {
+        const auto found = findSymbol(blocks, kBlockA, var.name);
+        CHECK_EQ(found.size(), size_t(1));
+        checkVar(found, 0, var.name.c_str(), var.lids, var.softdatatype);
+    }
+}
+
+TEST_CASE(typeinfo_finds_only_the_exact_name) {
+    const auto blocks = sampleBlocks();
+    for (const char* name :
+         {"", ".", "x", ".y", ".x.y", ".arr[0]", ".arr[4]", ".arr[01]", ".arr[ 1]", ".arr[1", ".arr[1]]",
+          ".arr[]", ".arr[1,2]", ".arr[99999999999999999999]", ".md[10]", ".md[10,22]", ".md[12,20]",
+          ".md[10;20]", ".s", ".sa", ".sa[0]", ".sa[0]m1", ".sa[2].m1"}) {
+        if (!findSymbol(blocks, kBlockA, name).empty())
+            s7cptest::fail(__FILE__, __LINE__, std::string("found a symbol for ") + name);
+    }
+}
+
+TEST_CASE(typeinfo_name_ends_after_an_index) {
+    auto blocks = sampleBlocks();
+    auto matrix = blocks.at(kBlockA).variables.front();
+    for (const auto& var : blocks.at(kBlockA).variables)
+        if (var.name == "md") matrix = var;
+    // A long name is not stored in the string itself, so a sanitizer sees a read behind it.
+    matrix.name = "a_matrix_with_a_long_name_xxxx";
+    blocks.at(kBlockA).variables.push_back(matrix);
+    CHECK_EQ(findSymbol(blocks, kBlockA, ".a_matrix_with_a_long_name_xxxx[10,20]").size(), size_t(1));
+    CHECK(findSymbol(blocks, kBlockA, ".a_matrix_with_a_long_name_xxxx[10").empty());
+}
+
+TEST_CASE(typeinfo_finds_an_array_by_its_name) {
+    const auto blocks = sampleBlocks();
+    const auto arr = findSymbol(blocks, kBlockA, ".arr");
+    checkVar(arr, 0, ".arr", {20}, kInt);
+    CHECK(arr.at(0).dimensions == std::vector<int>({3}));
+    CHECK(arr.at(0).lowerBounds == std::vector<int>({1}));
+    const auto md = findSymbol(blocks, kBlockA, ".md");
+    checkVar(md, 0, ".md", {30}, kInt);
+    CHECK(md.at(0).dimensions == std::vector<int>({2, 2}));
+    CHECK(md.at(0).lowerBounds == std::vector<int>({10, 20}));
+}
+
+TEST_CASE(typeinfo_finds_both_variables_with_one_name) {
+    // The name of a member can contain a dot.
+    auto blocks = sampleBlocks();
+    blocks.at(kBlockA).variables.push_back({"s.m1", 60, kInt, {}, 0});
+    CHECK_EQ(findSymbol(blocks, kBlockA, ".s.m1").size(), size_t(2));
+    CHECK_EQ(findSymbol(blocks, kBlockA, ".s.m2").size(), size_t(1));
+}
+
+TEST_CASE(typeinfo_list_stops_at_the_limit) {
+    const auto blocks = sampleBlocks();
+    // An array that does not fit is left out completely.
+    for (const auto& [limit, size] : std::map<size_t, size_t>{{0, 0}, {5, 3}, {13, 10}, {14, 14}}) {
+        bool truncated = false;
+        CHECK_EQ(expandSymbols(blocks, kBlockA, limit, &truncated).size(), size);
+        CHECK_EQ(truncated, limit < 14);
+    }
 }

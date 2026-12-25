@@ -34,14 +34,16 @@ public:
     void send(const uint8_t* plain, size_t len);
     void send(const std::vector<uint8_t>& plain) { send(plain.data(), plain.size()); }
 
-    /// Receive and decrypt application data. Blocks for at least one TPDU and
-    /// returns whatever plaintext OpenSSL yields.
-    std::vector<uint8_t> recv();
-    bool pending() const
-        /// Returns whether OpenSSL can supply more buffered plaintext.
-    {
-        return SSL_pending(_ssl) > 0;
-    }
+    /// Decrypts the next part of what has already been read. Returns nothing
+    /// when OpenSSL needs another packet.
+    std::vector<uint8_t> decrypt();
+
+    /// Reads one packet for decrypt(). Returns false when it carries no data.
+    bool feedOneTpdu();
+
+    /// The same, but also returns false when the packet is not complete at `end`.
+    /// The next call goes on with it.
+    bool feedOneTpdu(Socket::Clock::time_point end);
 
     /// TLS exporter secret with label "EXPERIMENTAL_OMS" (32 bytes), consumed by
     /// the S7comm+ legitimation step.
@@ -50,7 +52,7 @@ public:
 private:
     void negotiate();
     void pumpOutgoing();          // drain the write-BIO to the COTP channel
-    void feedOneTpdu();           // read one COTP TPDU into the read-BIO
+    bool feed(const std::vector<uint8_t>& packet); // hand it to OpenSSL, false if it is empty
 
     Cotp& _cotp;
     SSL_CTX* _ctx = nullptr;

@@ -374,35 +374,56 @@ TEST_CASE(values_decode_sparse_array) {
     CHECK_EQ(v.elements[1].i, int64_t(900));
 }
 
-// String / WString datablock values arrive as a char array with a
-// [max length, current length, chars...] header (see Client::read). Verify the
-// array decodes to the right elements; reassembly to std::string is checked by
-// the live tests and the Client layer.
-TEST_CASE(values_decode_wstring_as_array) {
-    // WString "A" plus U+00F6 as read back: UInt array [max=8, cur=3, 'A', 0xc3, 0xb6]
-    // (U+00F6 is two UTF-8 bytes). datatype UInt, flags Array.
-    ByteWriter w;
-    w.u8(0x10);
-    w.u8(dtype::UInt);
-    vlq::encodeU32(w, 5);
-    w.u16(8);            // max length
-    w.u16(3);            // current length in bytes
-    w.u16('A');
-    w.u16(0xc3);
-    w.u16(0xb6);
+// String / WString datablock values are a char array with a
+// [max length, current length, chars...] header. The chars of a String are
+// Latin-1 bytes, those of a WString are UTF-16 units.
+namespace {
+
+std::string decodeText(const ByteWriter& w, uint32_t softDatatype) {
     ByteReader r(w.data());
-    DecodedValue v = decodeValue(r);
+    const auto value = tag::decodeTag(decodeValue(r), softDatatype);
     CHECK(r.eof());
-    CHECK_EQ(v.flags, uint8_t(0x10));
-    CHECK_EQ(v.elements.size(), size_t(5));
-    CHECK_EQ(v.elements[0].i, int64_t(8));
-    CHECK_EQ(v.elements[1].i, int64_t(3));
-    // Reassembling elements[2..2+cur] as UTF-8 yields "A" plus U+00F6.
-    std::string s;
-    uint32_t cur = static_cast<uint32_t>(v.elements[1].i);
-    for (uint32_t i = 0; i < cur; ++i)
-        s.push_back(static_cast<char>(static_cast<uint8_t>(v.elements[2 + i].i)));
-    CHECK_EQ(s, std::string("A\xc3\xb6"));
+    CHECK(value.type == ValueType::String);
+    return value.s;
+}
+
+} // namespace
+
+TEST_CASE(values_string_with_umlaut) {
+    const std::string text = "A\xc3\xb6"; // A and U+00F6
+    ByteWriter narrow, expectNarrow;
+    tag::encodeString(narrow, text, false, 4);
+    encodeUSIntArray(expectNarrow, {4, 2, 'A', 0xf6, 0, 0});
+    CHECK(narrow.data() == expectNarrow.data());
+    CHECK_EQ(decodeText(narrow, softdt::String), text);
+
+    ByteWriter wide, expectWide;
+    tag::encodeString(wide, text, true, 4);
+    encodeUIntArray(expectWide, {4, 2, 'A', 0xf6});
+    CHECK(wide.data() == expectWide.data());
+    CHECK_EQ(decodeText(wide, softdt::WString), text);
+}
+
+TEST_CASE(values_wstring_with_surrogate_pair) {
+    const std::string text = "A\xf0\x9f\x98\x80"; // A and U+1F600
+    ByteWriter w, expect;
+    tag::encodeString(w, text, true, 4);
+    encodeUIntArray(expect, {4, 3, 'A', 0xd83d, 0xde00});
+    CHECK(w.data() == expect.data());
+    CHECK_EQ(decodeText(w, softdt::WString), text);
+}
+
+TEST_CASE(values_wstring_with_half_a_surrogate_pair) {
+    const auto decode = [](const std::vector<uint16_t>& array) {
+        ByteWriter w;
+        encodeUIntArray(w, array);
+        return decodeText(w, softdt::WString);
+    };
+    // Each half becomes U+FFFD.
+    CHECK_EQ(decode({4, 3, 'A', 0xd83d, 'B'}), std::string("A\xef\xbf\xbd" "B"));
+    CHECK_EQ(decode({4, 3, 'A', 0xde00, 'B'}), std::string("A\xef\xbf\xbd" "B"));
+    // The text ends inside the pair.
+    CHECK_EQ(decode({4, 2, 'A', 0xd83d, 0xde00}), std::string("A\xef\xbf\xbd"));
 }
 
 // Timestamp/Timespan don't appear as initialized scalars in the DB sources in

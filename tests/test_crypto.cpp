@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
-// Legitimation building blocks: the SHA-1 digest and the USInt-array value
-// encoding used for the legacy challenge response
-// (challengeResponse = sha1(password) XOR challenge).
+// Password login: the digests, the encryption, the answers to the challenge of
+// the PLC and the choice between the two login methods.
 
 #include "TestHarness.h"
+
+#include <numeric>
 
 #include "core/ByteBuffer.h"
 #include "proto/Decode.h"
@@ -12,9 +13,36 @@
 #include "proto/Value.h"
 #include "transport/Crypto.h"
 #include "transport/TlsChannel.h"
+#include "transport/Transport.h"
+#include "s7cp/Client.h"
 #include "s7cp/Errors.h"
 
 using namespace s7cp;
+
+namespace {
+
+std::vector<uint8_t> hex(const std::string& text) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i + 1 < text.size(); i += 2)
+        out.push_back(static_cast<uint8_t>(std::stoi(text.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+/// Returns `count` bytes that count up from `first`.
+std::vector<uint8_t> counting(uint8_t first, size_t count) {
+    std::vector<uint8_t> out(count);
+    std::iota(out.begin(), out.end(), first);
+    return out;
+}
+
+template <typename Call>
+bool throwsError(Error error, Call call) {
+    try { call(); }
+    catch (const S7cpException& e) { return e.error() == error; }
+    return false;
+}
+
+} // namespace
 
 TEST_CASE(crypto_sha1_known_vector) {
     // FIPS-180 test vector: SHA1("abc").
@@ -60,22 +88,83 @@ TEST_CASE(crypto_aes256_cbc_known_answer) {
     CHECK_EQ(block1, wantBlock1);
 }
 
-TEST_CASE(crypto_challenge_response_xor) {
-    // The response is sha1(password) XOR challenge; both are 20 bytes.
-    std::string password = "Admin123456!";
-    std::vector<uint8_t> digest =
-        transport::crypto::sha1(std::vector<uint8_t>(password.begin(), password.end()));
-    CHECK_EQ(digest.size(), size_t(20));
+// The expected bytes of the two login tests were computed with sha1sum,
+// sha256sum and `openssl enc -aes-256-cbc`, not with this library.
 
-    std::vector<uint8_t> challenge(20);
-    for (size_t i = 0; i < 20; ++i) challenge[i] = static_cast<uint8_t>(i * 7 + 1);
+TEST_CASE(login_legacy_answer) {
+    // sha1("Admin123456!") XOR the challenge
+    CHECK_EQ(transport::legacyLogin("Admin123456!", counting(0x10, 20)),
+             hex("be351498079e70cb41287c8d7073db9d3ba342b6"));
+    CHECK(throwsError(Error::AccessDenied, [] { transport::legacyLogin("Admin123456!", counting(0x10, 19)); }));
+}
 
-    std::vector<uint8_t> response = digest;
-    for (size_t i = 0; i < response.size(); ++i) response[i] ^= challenge[i];
+TEST_CASE(login_new_answer) {
+    std::vector<uint8_t> secret = counting(0x00, 32);
+    const std::vector<uint8_t> challenge = counting(0xa0, 20); // only 16 bytes are used
+    CHECK(throwsError(Error::AccessDenied,
+        [&] { transport::newLogin("Admin123456!", "", counting(0xa0, 15), secret); }));
 
-    // XOR is reversible: response XOR challenge recovers the digest.
-    for (size_t i = 0; i < response.size(); ++i)
-        CHECK_EQ(uint8_t(response[i] ^ challenge[i]), digest[i]);
+    // Without a user name: type 1, an empty name and the SHA-1 of the password
+    // 001700009dd0 82bb51 000401 82bb52 00140000 82bb53 00140014 ae24...6095 00
+    CHECK_EQ(transport::newLogin("Admin123456!", "", challenge, secret),
+             hex("7daf3a0f450f2a7616886c17551296dbc0f5d31cc93d5e960fdd40f3e90ff370"
+                 "55d73b3f5360cd36551f822adc79af72"));
+    // The key was sha256(secret). The next login makes its key from this one.
+    CHECK_EQ(secret, hex("630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"));
+
+    // With a user name: type 2, the name and the password itself
+    // 001700009dd0 82bb51 000402 82bb52 00140008 6f70...6f72 82bb53 00140008 5365...7421 00
+    CHECK_EQ(transport::newLogin("Secret1!", "operator", challenge, secret),
+             hex("8036c219c98be8dc24862fff6b2f8965c1028d647d7733900c5af3f778c647a9"
+                 "72d3b7cc2f446ecff8e9b614ece91702"));
+}
+
+TEST_CASE(login_method_by_firmware) {
+    enum Login { tooOld, legacy, modern };
+    const struct { const char* device; Login login; } cases[] = {
+        // S7-1500
+        {"1;6ES7 513-1AL02-0AB0;V2.8", tooOld},
+        {"1;6ES7 513-1AL02-0AB0;V2.9", legacy},
+        {"1;6ES7 513-1AL02-0AB0;V3.0", legacy},
+        {"1;6ES7 513-1AL02-0AB0;V3.1", modern},
+        // S7-1200
+        {"1;6ES7 212-1HG40-0XB0;V4.2", tooOld},
+        {"1;6ES7 212-1HG40-0XB0;V4.3", legacy},
+        {"1;6ES7 212-1HG40-0XB0;V4.6", legacy},
+        {"1;6ES7 212-1HG40-0XB0;V4.7", modern},
+        // S7-1200 G2, whose versions start at V1.0 again
+        {"1;6ES7 212-1HG50-0XB0;V1.0", modern},
+        // S7-1507S
+        {"1;6ES7 672-7AC01-0YA0;V21.8", tooOld},
+        {"1;6ES7 672-7AC01-0YA0;V21.9", legacy},
+        {"1;6ES7 672-7AC01-0YA0;V30.1", legacy},
+    };
+    for (const auto& c : cases) {
+        bool parsed = true;
+        Login login = tooOld;
+        try { login = transport::selectNewLegitimation(c.device, parsed) ? modern : legacy; }
+        catch (const S7cpException& e) { CHECK(e.error() == Error::Unsupported); }
+        if (!parsed || login != c.login) s7cptest::fail(__FILE__, __LINE__, c.device);
+    }
+}
+
+TEST_CASE(login_method_unknown) {
+    const std::string texts[] = {
+        "",
+        "S7Server",
+        "1;6ES7 313-5BG04-0AB0;V3.3",
+        "1;6ES7 513-1AL02-0AB0;V3.99999999999",
+        "1;" + std::string(50000, 'x') + "6ES7 513-1AL02-0AB0;V3.1",
+    };
+    for (const auto& text : texts) {
+        bool parsed = true;
+        CHECK(!transport::selectNewLegitimation(text, parsed));
+        CHECK(!parsed);
+    }
+}
+
+TEST_CASE(exporter_secret_without_session) {
+    CHECK(throwsError(Error::NotConnected, [] { Client().tlsExporterSecret(); }));
 }
 
 TEST_CASE(crypto_usint_array_roundtrip) {

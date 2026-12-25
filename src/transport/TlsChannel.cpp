@@ -90,11 +90,19 @@ void TlsChannel::pumpOutgoing() {
         _cotp.sendTpdu(out);
 }
 
-void TlsChannel::feedOneTpdu() {
-    std::vector<uint8_t> in = _cotp.recvTpdu();
-    int written = BIO_write(_rbio, in.data(), static_cast<int>(in.size()));
-    if (written <= 0 || static_cast<size_t>(written) != in.size())
+bool TlsChannel::feedOneTpdu() { return feed(_cotp.recvTpdu()); }
+
+bool TlsChannel::feedOneTpdu(Socket::Clock::time_point end) {
+    std::vector<uint8_t> packet;
+    return _cotp.recvTpdu(packet, end) && feed(packet);
+}
+
+bool TlsChannel::feed(const std::vector<uint8_t>& packet) {
+    if (packet.empty()) return false;
+    int written = BIO_write(_rbio, packet.data(), static_cast<int>(packet.size()));
+    if (written <= 0 || static_cast<size_t>(written) != packet.size())
         throw S7cpException(Error::TlsError, "BIO_write (rbio) short");
+    return true;
 }
 
 void TlsChannel::verifyFingerprint(const std::string& expected, const std::string& actual) {
@@ -116,6 +124,7 @@ void TlsChannel::accept() {
 
 void TlsChannel::negotiate() {
     for (;;) {
+        ERR_clear_error();
         int ret = SSL_do_handshake(_ssl);
         if (ret == 1) return;
         int err = SSL_get_error(_ssl, ret);
@@ -146,6 +155,7 @@ void TlsChannel::handshake(const std::string& certificateSha256) {
 void TlsChannel::send(const uint8_t* plain, size_t len) {
     size_t off = 0;
     while (off < len) {
+        ERR_clear_error();
         int n = SSL_write(_ssl, plain + off, static_cast<int>(len - off));
         if (n <= 0)
             throw S7cpException(Error::TlsError, sslErr("SSL_write"));
@@ -154,24 +164,16 @@ void TlsChannel::send(const uint8_t* plain, size_t len) {
     }
 }
 
-std::vector<uint8_t> TlsChannel::recv() {
-    std::vector<uint8_t> plain;
-    for (;;) {
-        char buf[4096];
-        int n = SSL_read(_ssl, buf, sizeof(buf));
-        if (n > 0) {
-            plain.insert(plain.end(), buf, buf + n);
-            // Return once OpenSSL has no more buffered plaintext for now.
-            if (SSL_pending(_ssl) == 0) return plain;
-            continue;
-        }
-        int err = SSL_get_error(_ssl, n);
-        if (err == SSL_ERROR_WANT_READ) {
-            feedOneTpdu(); // need another ciphertext TPDU to make progress
-            continue;
-        }
-        throw S7cpException(Error::TlsError, sslErr("SSL_read"));
-    }
+std::vector<uint8_t> TlsChannel::decrypt() {
+    uint8_t buf[4096];
+    ERR_clear_error();
+    const int n = SSL_read(_ssl, buf, sizeof(buf));
+    if (n > 0) return std::vector<uint8_t>(buf, buf + n);
+    const int err = SSL_get_error(_ssl, n);
+    if (err == SSL_ERROR_WANT_READ) return {};
+    if (err == SSL_ERROR_ZERO_RETURN)
+        throw S7cpException(Error::TcpReceiveFailed, "connection closed by peer");
+    throw S7cpException(Error::TlsError, sslErr("SSL_read"));
 }
 
 std::array<uint8_t, 32> TlsChannel::exporterSecret() const {

@@ -20,6 +20,7 @@ const char* toString(Error e) noexcept {
         case Error::PlcError: return "PlcError";
         case Error::AccessDenied: return "AccessDenied";
         case Error::Unsupported: return "Unsupported";
+        case Error::ProgramChanged: return "ProgramChanged";
     }
     return "Unknown";
 }

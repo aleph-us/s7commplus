@@ -107,7 +107,7 @@ std::vector<uint8_t> buildCycleTimesExplore(uint16_t sequenceNumber, uint32_t se
     return w.data();
 }
 
-static void parseHeader(ByteReader& r, ExploreHeader& resp) {
+void parseExploreHeader(ByteReader& r, ExploreHeader& resp) {
     r.u8(); // protocol version
     if (r.u8() != opcode::Response)
         throw S7cpException(Error::ProtocolError, "ExploreResponse: not a Response");
@@ -126,7 +126,7 @@ static void parseHeader(ByteReader& r, ExploreHeader& resp) {
 CycleTimesResponse parseCycleTimesResponse(const std::vector<uint8_t>& pdu) {
     ByteReader r(pdu);
     CycleTimesResponse resp;
-    parseHeader(r, resp);
+    parseExploreHeader(r, resp);
     if (resp.hasError()) return resp;
     // PLCSIM Advanced V7 reports 48 in the Explore header even when
     // reading object 52. Check the actual returned object independently.
@@ -164,7 +164,7 @@ CycleTimesResponse parseCycleTimesResponse(const std::vector<uint8_t>& pdu) {
 ExploreResponse parseListDatablocksResponse(const std::vector<uint8_t>& pdu) {
     ByteReader r(pdu);
     ExploreResponse resp;
-    parseHeader(r, resp);
+    parseExploreHeader(r, resp);
     std::vector<DecodedObject> objects = decodeObjectList(r);
     for (const auto& obj : objects) {
         if (obj.classId != ids::DB_Class_Rid) continue;
