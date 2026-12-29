@@ -5,7 +5,7 @@ on Siemens S7-1200 and S7-1500 controllers. The library also provides a read-onl
 monitor, change and alarm subscriptions, and a simulator engine. For
 classic S7 communication by absolute offset, see [Snap7](https://snap7.sourceforge.net/).
 
-Aleph ONE Software Engineering LLC is the open-source steward of this project.
+[Aleph ONE](https://devsx.io) Software Engineering LLC is the open-source steward of this project.
 See [how to contribute](CONTRIBUTING.md), the [security policy](SECURITY.md)
 and the [changelog](CHANGELOG.md).
 
