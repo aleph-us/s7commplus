@@ -1,34 +1,40 @@
 # s7commplus
 
-C++20 client, read-only CPU monitor and simulator engine for the Siemens **S7comm-plus** protocol: symbolic (tag based)
-access to **optimized data blocks** on S7-1200/1500 PLCs. It browses the
-symbolic address book of the PLC and reads and writes variables by name,
-without turning off block optimization on the PLC.
+Use S7comm-plus from C++20 to read and write symbols in optimized data blocks
+on Siemens S7-1200 and S7-1500 controllers. The library also provides a read-only CPU
+monitor, change and alarm subscriptions, and a simulator engine. For
+classic S7 communication by absolute offset, see [Snap7](https://snap7.sourceforge.net/).
 
-Classic S7 communication by absolute offset (S7-300/400, non-optimized blocks)
-is not covered here; that is what `snap7` is for.
+Aleph ONE Software Engineering LLC is the open-source steward of this project.
+See [how to contribute](CONTRIBUTING.md), the [security policy](SECURITY.md)
+and the [changelog](CHANGELOG.md).
 
 ## Origin and license
 
-The protocol implementation is taken from the C# project
-[S7CommPlusDriver](https://github.com/thomas-v2/S7CommPlusDriver) by Thomas
-Wiens and rewritten in C++. The PLC test programs in `tests/data/plc/`
-(except `verify/`) are taken from that project unchanged.
+We ported [S7CommPlusDriver](https://github.com/thomas-v2/S7CommPlusDriver)
+by Thomas Wiens from C# to C++. The upstream transport credits Davide
+Nardella for work based on Sharp7. The [PLC test sources](tests/data/plc/README.md)
+include unchanged upstream programs and a separate fixture for this port.
 
-As a derivative work this library is licensed under the **LGPL-3.0** (see
-`lgpl-3.0.txt` and `gpl.txt`). It MUST be built and linked as a shared
-library. Codec tests use a separate, uninstalled shared library to
-exercise private interfaces without embedding the implementation in an
-executable. Both targets stay shared even with `BUILD_SHARED_LIBS=OFF`.
+The library is licensed under **LGPL-3.0-or-later**. See [LICENSE](LICENSE),
+[the incorporated GPL terms](gpl.txt) and [NOTICE](NOTICE).
+`lgpl-3.0.txt` is an identical copy of `LICENSE` kept for downstream packaging.
+
+This project ships and supports shared libraries only. Both the installed
+library and the private codec test library stay shared even with
+`BUILD_SHARED_LIBS=OFF`. This is our build policy. Section 4 of the
+[LGPL](LICENSE) describes the options for distributing combined works,
+including providing the materials needed to relink an application.
 
 ## Building and testing
 
 The standalone build needs a C++20 compiler, CMake 3.16 or later and
-OpenSSL 3. No PLC, POCO or Devs checkout is needed for the tests.
+OpenSSL 3. The tests run offline without a PLC or other Aleph ONE projects.
 
 On Linux, enter the pinned environment with `nix-shell --pure`. On
 Windows, use a Visual Studio developer prompt with Ninja and OpenSSL
-on the search path. Set `OPENSSL_ROOT_DIR` if needed.
+on the search path. Set `OPENSSL_ROOT_DIR` if needed. Run these commands
+from the repository root.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -37,28 +43,66 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix ./stage
 ```
 
-The diagnostic client is built in `build/bin`. To use the installed library,
-pass its installation prefix in `CMAKE_PREFIX_PATH` to a CMake project.
-See [the consumer test](tests/consumer/CMakeLists.txt).
+With CTest older than 3.20, run `ctest --output-on-failure` inside the
+build directory instead. The diagnostic client is built in `build/bin`.
+To use the installed library, set `CMAKE_PREFIX_PATH` to the installation
+prefix. See the [consumer test](tests/consumer/CMakeLists.txt).
 
 ```cmake
 find_package(s7commplus 1 CONFIG REQUIRED)
 target_link_libraries(my_application PRIVATE s7commplus::s7commplus)
 ```
 
-## Supported PLCs
+## Read one counter
 
-Connections always run over TLS 1.3, so the PLC needs firmware with secure
-communication:
+The [read-only example](examples/read-counter/main.cpp) reads the
+`INT` named `DB_NestedTest.counter` from the [sample program](tests/data/plc/verify/README.md).
+Build it against the installed library. These commands use Bash on Linux.
 
-- S7-1500 from firmware V2.9
-- S7-1200 from firmware V4.5
+```sh
+cmake -S examples/read-counter -B build-example -G Ninja -DCMAKE_PREFIX_PATH="$PWD/stage"
+cmake --build build-example
+./build-example/read-counter --help
+```
 
-Older firmware is not supported. Access-protected PLCs are supported by
-password legitimation on connect: the legacy method (firmware V2.9 - V3.0) and
-the new AES-CBC method (firmware V3.1 and newer) are selected automatically
-from the firmware the PLC reports. A user name selects the login with user
-management (firmware V3.1 and newer).
+On Windows, use the same Ninja build commands in PowerShell. Add
+`$PWD\stage\bin` and the OpenSSL DLL directory to your current process's
+`PATH` before running `.\build-example\read-counter.exe`.
+
+Use an isolated test instance that already permits this read without a
+password. Obtain the SHA-256 fingerprint of its leaf certificate from a
+trusted copy, independently of the connection. Pass it as 64 hex digits.
+Set `PLC_HOST` and `S7CP_CERT_SHA256` to those values in your shell.
+
+```sh
+./build-example/read-counter "$PLC_HOST" "$S7CP_CERT_SHA256"
+```
+
+The initial fixture prints `DB_NestedTest.counter = 1234`. An optional
+third argument overrides port 102. A different certificate or unexpected
+data type stops the example with an error.
+
+## Compatibility and verification
+
+The client uses TLS 1.3. The firmware targets are S7-1500 V2.9 or later
+and S7-1200 V4.5 or later with secure communication configured.
+The following checks cover different parts of the implementation.
+
+| Environment | Verified | Outside this check |
+| --- | --- | --- |
+| Linux and Windows CI | Codecs, simulator model, installation, consumer build and example startup | Connections to live equipment |
+| C++ simulator | Symbolic reads and writes, changed layouts in an open session, rejection of a stale write and subsequent recovery | How a Siemens CPU handles a live program download |
+| PLCSIM Advanced V7, simulated S7-1500 | Symbol reads and writes, block timestamps, diagnostics, mode and clock, DTL round trip, change delivery and alarm registration | Live STEP 7 download, DATE_AND_TIME on the CPU and delivery of an actual alarm |
+| Physical S7-1200 and S7-1500 | No hardware qualification claimed | Validate the intended firmware and project before deployment |
+
+We still need to verify whether a live download preserves the session,
+reuses member addresses and changes the block timestamps on Siemens CPUs.
+See [program changes and write precautions](#address-caching-and-program-downloads).
+
+For access-protected PLCs the client selects password authentication from
+the reported firmware version. It uses the legacy method on V2.9 and V3.0
+and the AES-CBC method from V3.1. Supplying a user name selects login with
+user management on V3.1 and later.
 
 ## Address caching and program downloads
 
@@ -142,13 +186,14 @@ src/proto/         PDUs, value codecs, type-info parsing, object ids
 src/client/        s7cp::Client and s7cp::CpuMonitor
 src/server/        simulation protocol engine with host-provided sockets
 tools/s7cp-cli/    command line client for diagnostics
+examples/          read-only client for the installed library
 tests/             unit tests, no PLC needed
 tests/data/plc/    TIA Portal sources of the test programs
 ```
 
 ## Diagnostics
 
-`s7cp-cli` connects to a PLC and runs one command:
+`s7cp-cli` connects to a PLC and runs one command.
 
 ```sh
 s7cp-cli connect <plc> [port]

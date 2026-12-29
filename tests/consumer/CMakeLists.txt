@@ -10,3 +10,7 @@ add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE s7commplus::s7commplus)
 enable_testing()
 add_test(NAME installed-library COMMAND consumer)
+
+add_subdirectory(../../examples/read-counter read-counter)
+add_test(NAME example-help COMMAND read-counter --help)
+set_tests_properties(example-help PROPERTIES PASS_REGULAR_EXPRESSION "DB_NestedTest.counter")

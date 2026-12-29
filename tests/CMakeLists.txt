@@ -29,3 +29,9 @@ target_link_libraries(${TESTUNIT} PRIVATE S7CommPlusCodecTests)
 add_test(NAME ${S7CP_TEST_NAME} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 	COMMAND $<TARGET_FILE:${TESTUNIT}>)
 set_tests_properties(${S7CP_TEST_NAME} PROPERTIES ENVIRONMENT "${S7CP_TEST_ENV}")
+
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+	# Downstream packaging uses the historical filename.
+	add_test(NAME license-text COMMAND "${CMAKE_COMMAND}" -E compare_files
+		"${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/lgpl-3.0.txt")
+endif()

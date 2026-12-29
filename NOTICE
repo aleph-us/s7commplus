@@ -4,10 +4,17 @@ C++ adaptation of S7CommPlusDriver by Thomas Wiens
 https://github.com/thomas-v2/S7CommPlusDriver
 Copyright (C) 2023 Thomas Wiens
 
-The C++ port and extensions were developed by Aleph ONE Software Engineering LLC
-in 2026. Changes include symbolic reads and writes, certificate verification,
-CPU diagnostics and a simulator protocol engine. The original TIA test sources
-are identified in tests/data/plc/README.md.
+The upstream driver's transport code credits Davide Nardella for the
+parts based on Snap7 (Sharp7.cs), distributed under the GNU LGPL.
+https://github.com/thomas-v2/S7CommPlusDriver/tree/master/src/S7CommPlusDriver/Net
 
+C++ port and extensions
+Copyright (c) 2026 Aleph ONE Software Engineering LLC
+Modified in December 2026 to provide a C++20 shared library with symbolic
+reads and writes, certificate verification, CPU diagnostics, notifications
+and a simulator protocol engine. See tests/data/plc/README.md for the
+provenance of the TIA Portal test sources.
+
+SPDX-License-Identifier: LGPL-3.0-or-later
 Distributed under the GNU Lesser General Public License version 3 or later.
 See lgpl-3.0.txt and gpl.txt.
