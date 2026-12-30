@@ -99,10 +99,22 @@ We still need to verify whether a live download preserves the session,
 reuses member addresses and changes the block timestamps on Siemens CPUs.
 See [program changes and write precautions](#address-caching-and-program-downloads).
 
-For access-protected PLCs the client selects password authentication from
-the reported firmware version. It uses the legacy method on V2.9 and V3.0
-and the AES-CBC method from V3.1. Supplying a user name selects login with
-user management on V3.1 and later.
+For password-only login, the client selects the authentication method
+from the controller family and reported firmware version.
+
+| Controller | Legacy method | AES-CBC method |
+| --- | --- | --- |
+| S7-1500 | V2.9 through V3.0 | V3.1 and later |
+| S7-1200 | V4.3 through V4.6 | V4.7 and later |
+| S7-1200 G2 | — | All recognized G2 versions |
+| S7-1507S | V21.9 and later | — |
+
+These [selection rules](src/transport/Transport.cpp) have
+[offline tests](tests/test_crypto.cpp) for each family. The S7-1200 rule
+recognizes V4.3 and V4.4, but the secure communication target starts at V4.5.
+
+Supplying a user name selects the AES-CBC method for user management.
+The controller must support user management.
 
 ## Address caching and program downloads
 
